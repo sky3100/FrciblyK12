@@ -1,6 +1,10 @@
-# aBaiAutoplus
+# FrciblyK12
 
-aBaiAutoplus 是一个以 ChatGPT free 账号注册、管理和本地配置为主的 Web 面板。当前公开前端侧栏只暴露三个顶层入口：`总览`、`chatgpt free`、`设置`。
+FrciblyK12 是一个以 ChatGPT free 账号注册、管理和本地配置为主的 Web 面板。当前公开前端侧栏只暴露三个顶层入口：`总览`、`chatgpt free`、`设置`。
+
+当前维护仓库：`https://github.com/sky3100/FrciblyK12`
+
+联系与教程频道：`https://t.me/laogou_365`
 
 本 README 仅按当前前端可见菜单描述项目能力。代码中可能仍存在历史页面、内部路由或实验组件，但它们不属于当前公开入口。
 
@@ -162,7 +166,7 @@ npm run build
 
 本项目使用 AGPL-3.0 许可证。项目基于 `lxf746/any-auto-register` 的插件化注册框架二次开发，感谢原作者的开源工作。
 
-## 友情链接
+## 联系方式
 
-- [LINUX DO - 新的理想型社区](https://linux.do/)
+- Telegram：<https://t.me/laogou_365>
 

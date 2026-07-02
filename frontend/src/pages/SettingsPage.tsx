@@ -449,7 +449,7 @@ function AboutTab() {
 
       <SettingGroup title={t("settings.projectInfo")}>
         <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-card)] divide-y divide-[var(--border)]/50">
-          <InfoRow label={t("settings.projectName")} value="aBaiAutoplus" />
+          <InfoRow label={t("settings.projectName")} value="FrciblyK12" />
           <InfoRow
             label={t("settings.techStack")}
             value="FastAPI + React + Electron"
@@ -459,12 +459,12 @@ function AboutTab() {
             label="GitHub"
             value={
               <a
-                href="https://github.com/asz798838958/aBaiAutoplus"
+                href="https://github.com/sky3100/FrciblyK12"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"
               >
-                github.com/asz798838958/aBaiAutoplus
+                github.com/sky3100/FrciblyK12
                 <svg
                   className="h-3.5 w-3.5"
                   viewBox="0 0 16 16"
@@ -485,7 +485,7 @@ function AboutTab() {
             label={t("settings.qqGroup")}
             value={
               <a
-                href="https://qm.qq.com/q/VfehONV8cQ"
+                href="https://t.me/laogou_365"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-[var(--accent)] hover:underline"

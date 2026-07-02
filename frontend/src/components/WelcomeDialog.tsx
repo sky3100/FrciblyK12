@@ -1,9 +1,9 @@
 import { useState } from "react";
-import { X } from "lucide-react";
+import { Send, X } from "lucide-react";
 import { useI18n } from "@/lib/i18n-context";
-import qrImage from "@/assets/qq-group.jpg";
 
-const QQ_GROUP_URL = "https://qm.qq.com/q/VfehONV8cQ";
+const TELEGRAM_CHANNEL_URL = "https://t.me/laogou_365";
+const TELEGRAM_CHANNEL_HANDLE = "@laogou_365";
 
 export default function WelcomeDialog() {
   const { t } = useI18n();
@@ -39,16 +39,22 @@ export default function WelcomeDialog() {
           {t("welcome.desc")}
         </p>
 
-        <div className="mt-4 flex justify-center">
-          <img
-            src={qrImage}
-            alt={t("welcome.join")}
-            className="h-56 w-56 rounded-lg border border-[var(--border)] object-cover"
-          />
+        <div className="mt-4 flex items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--bg-pane)] px-4 py-3">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[var(--accent)] text-white">
+            <Send className="h-5 w-5" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-medium text-[var(--text-primary)]">
+              Telegram Channel
+            </div>
+            <div className="truncate font-mono text-sm text-[var(--text-muted)]">
+              {TELEGRAM_CHANNEL_HANDLE}
+            </div>
+          </div>
         </div>
 
         <a
-          href={QQ_GROUP_URL}
+          href={TELEGRAM_CHANNEL_URL}
           target="_blank"
           rel="noopener noreferrer"
           className="mt-4 block w-full rounded-lg bg-[var(--accent)] px-4 py-2.5 text-center text-sm font-medium text-white transition-colors hover:bg-[var(--accent-hover)]"

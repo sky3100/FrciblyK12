@@ -117,7 +117,7 @@ function Sidebar({
               A
             </div>
             <span className="truncate text-sm font-semibold text-[var(--text-primary)]">
-              aBaiAutoplus
+              FrciblyK12
             </span>
           </div>
         )}
@@ -329,7 +329,7 @@ function LoginScreen({ onLogin }: { onLogin: (token: string) => void }) {
             A
           </div>
           <h1 className="text-base font-semibold text-[var(--text-primary)]">
-            aBaiAutoplus
+            FrciblyK12
           </h1>
         </div>
         <p className="text-sm text-[var(--text-muted)]">{t("login.prompt")}</p>
