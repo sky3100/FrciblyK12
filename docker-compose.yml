@@ -1,10 +1,12 @@
 services:
   app:
     build: .
+    init: true
+    shm_size: "1gb"
     ports:
       - "8000:8000"   # FastAPI / Web UI
-      - "6080:6080"   # noVNC (headed 浏览器预览)
-      - "8889:8889"   # Turnstile Solver
+      - "127.0.0.1:6080:6080"   # noVNC (headed 浏览器预览)
+      - "127.0.0.1:8889:8889"   # Turnstile Solver
     environment:
       - DISPLAY=:99
       - ACCOUNT_MANAGER_DATABASE_URL=sqlite:////app/data/account_manager.db

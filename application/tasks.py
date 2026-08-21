@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import json
 import queue
+import re
+import secrets
 import threading
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, select, func
 
 from core.account_graph import (
@@ -18,9 +22,11 @@ from core.account_graph import (
     recover_lifecycle_status_for_valid_account,
 )
 from core.base_platform import AccountStatus, RegisterConfig
+from core.config_store import config_store
 from core.datetime_utils import format_local_clock, serialize_datetime
 from core.db import AccountModel, TaskEventModel, TaskLog, TaskModel, engine, save_account
 from core.platform_accounts import build_platform_account
+from core.proxy_urls import redact_proxy_url
 from core.registry import get
 from infrastructure.platform_runtime import PlatformRuntime
 from application.ctf_plus import CtfPlusAccountsService
@@ -45,6 +51,18 @@ TASK_STATUS_FAILED = "failed"
 TASK_STATUS_INTERRUPTED = "interrupted"
 TASK_STATUS_CANCEL_REQUESTED = "cancel_requested"
 TASK_STATUS_CANCELLED = "cancelled"
+TASK_STATUS_PAUSED = "paused"
+MAX_REGISTRATION_BATCH_CONCURRENCY = 20
+
+
+def _mask_proxy_for_log(proxy: str | None) -> str:
+    return redact_proxy_url(proxy)
+
+
+def _mask_phone_for_log(value: Any) -> str:
+    digits = "".join(char for char in str(value or "") if char.isdigit())
+    return f"{'*' * max(len(digits) - 4, 3)}{digits[-4:]}" if digits else "***"
+
 
 TERMINAL_TASK_STATUSES = {
     TASK_STATUS_SUCCEEDED,
@@ -56,10 +74,53 @@ ACTIVE_TASK_STATUSES = {
     TASK_STATUS_CLAIMED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_CANCEL_REQUESTED,
+    TASK_STATUS_PAUSED,
 }
 
 _task_locks: dict[str, threading.Lock] = {}
 _task_locks_guard = threading.Lock()
+_phone_bind_create_lock = threading.Lock()
+_phone_bind_secret_lock = threading.RLock()
+_phone_bind_secrets: dict[str, tuple[float, str]] = {}
+_PHONE_BIND_SECRET_TTL_SECONDS = 2 * 60 * 60
+_PHONE_BIND_TASK_ID_PATTERN = re.compile(r"^ahpb_[A-Za-z0-9_-]{20,64}$")
+_REGISTRATION_QUEUE_PAUSED_KEY = "registration_queue_paused"
+_registration_execution_slots = threading.BoundedSemaphore(MAX_REGISTRATION_BATCH_CONCURRENCY)
+
+
+def _prune_phone_bind_secrets(now: float | None = None) -> None:
+    current = time.monotonic() if now is None else float(now)
+    with _phone_bind_secret_lock:
+        expired = [
+            ref
+            for ref, (expires_at, _value) in _phone_bind_secrets.items()
+            if expires_at <= current
+        ]
+        for ref in expired:
+            _phone_bind_secrets.pop(ref, None)
+
+
+def _store_phone_bind_secret(value: str) -> str:
+    ref = secrets.token_urlsafe(24)
+    with _phone_bind_secret_lock:
+        _prune_phone_bind_secrets()
+        _phone_bind_secrets[ref] = (
+            time.monotonic() + _PHONE_BIND_SECRET_TTL_SECONDS,
+            str(value or ""),
+        )
+    return ref
+
+
+def _take_phone_bind_secret(ref: str) -> str:
+    with _phone_bind_secret_lock:
+        _prune_phone_bind_secrets()
+        item = _phone_bind_secrets.pop(str(ref or ""), None)
+    return item[1] if item else ""
+
+
+def _discard_phone_bind_secret(ref: str) -> None:
+    with _phone_bind_secret_lock:
+        _phone_bind_secrets.pop(str(ref or ""), None)
 
 
 def _utcnow() -> datetime:
@@ -68,6 +129,42 @@ def _utcnow() -> datetime:
 
 def _utcnow_iso() -> str:
     return _utcnow().isoformat().replace("+00:00", "Z")
+
+
+def is_registration_queue_paused() -> bool:
+    return str(config_store.get(_REGISTRATION_QUEUE_PAUSED_KEY, "0") or "0").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def registration_queue_control() -> dict[str, Any]:
+    with Session(engine) as session:
+        tasks = session.exec(
+            select(TaskModel).where(TaskModel.type == TASK_TYPE_REGISTER)
+        ).all()
+    counts = {
+        "pending": 0,
+        "paused": 0,
+        "active": 0,
+        "cancel_requested": 0,
+    }
+    for task in tasks:
+        if task.status == TASK_STATUS_PENDING:
+            counts["pending"] += 1
+        elif task.status == TASK_STATUS_PAUSED:
+            counts["paused"] += 1
+        elif task.status == TASK_STATUS_CANCEL_REQUESTED:
+            counts["cancel_requested"] += 1
+        elif task.status in {TASK_STATUS_CLAIMED, TASK_STATUS_RUNNING}:
+            counts["active"] += 1
+    return {
+        "paused": is_registration_queue_paused(),
+        "counts": counts,
+        "remaining": sum(counts.values()),
+    }
 
 
 def _serialize_datetime(value: datetime | None) -> str | None:
@@ -115,6 +212,55 @@ def _mutate_task(task_id: str, fn: Callable[[TaskModel], None]) -> Optional[Task
             return task
 
 
+def _mutate_task_from_worker(task_id: str, fn: Callable[[TaskModel], None]) -> Optional[TaskModel]:
+    with _task_lock(task_id):
+        with Session(engine) as session:
+            task = session.get(TaskModel, task_id)
+            if not _worker_writes_allowed(task):
+                return None
+            fn(task)
+            task.updated_at = _utcnow()
+            session.add(task)
+            session.commit()
+            session.refresh(task)
+            return task
+
+
+class TaskExecutionStopped(RuntimeError):
+    """Raised when a detached worker tries to perform a fenced side effect."""
+
+
+def _bounded_registration_concurrency(value: Any, total: int) -> int:
+    return min(
+        max(int(value or 1), 1),
+        max(int(total or 1), 1),
+        MAX_REGISTRATION_BATCH_CONCURRENCY,
+    )
+
+
+@contextmanager
+def _registration_execution_slot(cancel_check: Callable[[], bool] | None = None):
+    while True:
+        if callable(cancel_check) and cancel_check():
+            raise TaskExecutionStopped("任务已取消")
+        if _registration_execution_slots.acquire(timeout=0.25):
+            break
+    try:
+        if callable(cancel_check) and cancel_check():
+            raise TaskExecutionStopped("任务已取消")
+        yield
+    finally:
+        _registration_execution_slots.release()
+
+
+def _worker_writes_allowed(task: TaskModel | None) -> bool:
+    return bool(
+        task
+        and task.status not in TERMINAL_TASK_STATUSES
+        and task.status != TASK_STATUS_CANCEL_REQUESTED
+    )
+
+
 def _save_task_log(platform: str, email: str, status: str, error: str = "", detail: dict | None = None) -> None:
     with Session(engine) as session:
         log = TaskLog(
@@ -136,16 +282,84 @@ def _task_result_seed(result: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _task_account_keys(task_type: str, payload: dict[str, Any]) -> list[str]:
+    if task_type == TASK_TYPE_REGISTER:
+        email = str(payload.get("email") or "").strip().lower()
+        return [f"registration-email:{email}"] if email else []
     if task_type in {TASK_TYPE_ACCOUNT_CHECK, TASK_TYPE_PLATFORM_ACTION}:
         account_id = int(payload.get("account_id", 0) or 0)
         if account_id > 0:
             return [f"account:{account_id}"]
     if task_type in {TASK_TYPE_PHONE_BIND, TASK_TYPE_CODEX_OAUTH}:
         ids = [int(item) for item in payload.get("ids") or [] if int(item or 0) > 0]
+        if task_type == TASK_TYPE_PHONE_BIND:
+            ids.extend(
+                int(item)
+                for item in payload.get("fallback_ids") or []
+                if int(item or 0) > 0
+            )
         if not ids and int(payload.get("account_id") or 0) > 0:
             ids = [int(payload.get("account_id") or 0)]
-        return [f"account:{account_id}" for account_id in ids]
+        return [f"account:{account_id}" for account_id in dict.fromkeys(ids)]
     return []
+
+
+def _registration_batch_id(payload: dict[str, Any]) -> str:
+    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    batch_id = str(extra.get("registration_batch_id") or "").strip()
+    if not batch_id or len(batch_id) > 64:
+        return ""
+    if any(
+        not char.isascii() or (not char.isalnum() and char not in "-_")
+        for char in batch_id
+    ):
+        return ""
+    return batch_id
+
+
+def _task_runtime_lane(task_type: str, platform: str, payload: dict[str, Any]) -> str:
+    """Keep mailbox registration and existing-account AT recovery independent."""
+    normalized_platform = str(platform or payload.get("platform", "") or "").strip()
+    if not normalized_platform:
+        return ""
+    if task_type == TASK_TYPE_REGISTER:
+        batch_id = _registration_batch_id(payload)
+        return f"{normalized_platform}:registration{f':{batch_id}' if batch_id else ''}"
+    if task_type == TASK_TYPE_PHONE_BIND:
+        return f"{normalized_platform}:phone_bind"
+    if (
+        task_type == TASK_TYPE_PLATFORM_ACTION
+        and str(payload.get("action_id", "") or "").strip() == "refresh_access_token"
+    ):
+        return f"{normalized_platform}:at_recovery"
+    return normalized_platform
+
+
+def _task_runtime_lane_limit(
+    task_type: str,
+    payload: dict[str, Any],
+    fallback: int,
+) -> int:
+    if task_type == TASK_TYPE_PHONE_BIND:
+        return 3
+    if task_type != TASK_TYPE_REGISTER:
+        return max(int(fallback or 1), 1)
+    if not _registration_batch_id(payload):
+        return 1
+    extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+    try:
+        requested = int(extra.get("registration_batch_concurrency") or 1)
+    except (TypeError, ValueError):
+        requested = 1
+    return min(max(requested, 1), MAX_REGISTRATION_BATCH_CONCURRENCY)
+
+
+def _task_dispatch_priority(task_type: str, payload: dict[str, Any]) -> int:
+    if (
+        task_type == TASK_TYPE_PLATFORM_ACTION
+        and str(payload.get("action_id", "") or "").strip() == "refresh_access_token"
+    ):
+        return 0
+    return 10
 
 
 def serialize_task(task: TaskModel) -> dict[str, Any]:
@@ -159,7 +373,19 @@ def serialize_task(task: TaskModel) -> dict[str, Any]:
         "platform": task.platform,
         "status": task.status,
         "terminal": task.status in TERMINAL_TASK_STATUSES,
-        "cancellable": task.status in {TASK_STATUS_PENDING, TASK_STATUS_CLAIMED, TASK_STATUS_RUNNING, TASK_STATUS_CANCEL_REQUESTED},
+        "cancellable": task.status in {
+            TASK_STATUS_PENDING,
+            TASK_STATUS_CLAIMED,
+            TASK_STATUS_RUNNING,
+            TASK_STATUS_PAUSED,
+            TASK_STATUS_CANCEL_REQUESTED,
+        },
+        "pausable": task.type == TASK_TYPE_REGISTER and task.status in {
+            TASK_STATUS_PENDING,
+            TASK_STATUS_CLAIMED,
+            TASK_STATUS_RUNNING,
+        },
+        "resumable": task.type == TASK_TYPE_REGISTER and task.status == TASK_STATUS_PAUSED,
         "progress": f"{progress_current}/{progress_total}" if progress_total else "0/0",
         "progress_detail": {
             "current": progress_current,
@@ -200,8 +426,9 @@ def create_task(
     payload: dict[str, Any],
     progress_total: int = 1,
     result_seed: dict[str, Any] | None = None,
+    task_id: str = "",
 ) -> dict[str, Any]:
-    task_id = f"task_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+    task_id = str(task_id or f"task_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}")
     task = TaskModel(
         id=task_id,
         type=task_type,
@@ -222,12 +449,15 @@ def create_task(
 
 def create_register_task(payload: dict[str, Any]) -> dict[str, Any]:
     count = max(int(payload.get("count", 1) or 1), 1)
-    return create_task(
+    task = create_task(
         task_type=TASK_TYPE_REGISTER,
         platform=str(payload.get("platform", "")),
         payload=payload,
         progress_total=count,
     )
+    if is_registration_queue_paused():
+        return request_pause(task["id"]) or task
+    return task
 
 
 def create_account_check_task(account_id: int) -> dict[str, Any]:
@@ -262,16 +492,162 @@ def create_platform_action_task(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def create_phone_bind_task(payload: dict[str, Any]) -> dict[str, Any]:
-    selected = [item for item in payload.get("ids") or [] if int(item or 0) > 0]
-    fallback = [item for item in payload.get("fallback_ids") or [] if int(item or 0) > 0]
-    total = len(selected) if selected else max(len(fallback), 1)
-    return create_task(
-        task_type=TASK_TYPE_PHONE_BIND,
-        platform=str(payload.get("platform", "chatgpt") or "chatgpt"),
-        payload=payload,
-        progress_total=total,
+def _phone_bind_id_list(payload: dict[str, Any], key: str) -> list[int]:
+    raw = payload.get(key) or []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"phone-bind {key} must be a list")
+    if len(raw) > 100:
+        raise ValueError(f"phone-bind {key} supports at most 100 accounts")
+    try:
+        return [int(item) for item in raw if int(item or 0) > 0]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"phone-bind {key} contains an invalid account id") from exc
+
+
+def _phone_bind_target_ids(payload: dict[str, Any]) -> set[int]:
+    target_ids: set[int] = set()
+    for key in ("ids", "fallback_ids"):
+        try:
+            target_ids.update(
+                int(item)
+                for item in payload.get(key) or []
+                if int(item or 0) > 0
+            )
+        except (TypeError, ValueError):
+            continue
+    return target_ids
+
+
+def _phone_bind_request_fingerprint(payload: dict[str, Any]) -> tuple[Any, ...]:
+    ids = tuple(sorted({int(item) for item in payload.get("ids") or [] if int(item or 0) > 0}))
+    fallback_ids = tuple(
+        sorted({int(item) for item in payload.get("fallback_ids") or [] if int(item or 0) > 0})
     )
+    return (
+        str(payload.get("platform", "chatgpt") or "chatgpt"),
+        ids,
+        fallback_ids,
+        str(payload.get("browser_mode") or "camoufox_headed"),
+        str(payload.get("bit_profile_id") or ""),
+        int(payload.get("sms_wait_seconds") or 30),
+        int(payload.get("concurrency") or 1),
+    )
+
+
+def _serialize_idempotent_phone_bind_task(
+    existing: TaskModel,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    same_request = (
+        existing.type == TASK_TYPE_PHONE_BIND
+        and existing.platform == str(payload.get("platform", "chatgpt") or "chatgpt")
+        and _phone_bind_request_fingerprint(existing.get_payload())
+        == _phone_bind_request_fingerprint(payload)
+    )
+    if not same_request:
+        raise ValueError("phone-bind task_id is already used by a different request")
+    return serialize_task(existing)
+
+
+def _find_idempotent_phone_bind_task(
+    task_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not task_id:
+        return None
+    with Session(engine) as session:
+        existing = session.get(TaskModel, task_id)
+    if not existing:
+        return None
+    return _serialize_idempotent_phone_bind_task(existing, payload)
+
+
+def _active_phone_bind_conflicts(target_ids: set[int]) -> set[int]:
+    if not target_ids:
+        return set()
+    with Session(engine) as session:
+        tasks = session.exec(
+            select(TaskModel).where(TaskModel.type == TASK_TYPE_PHONE_BIND)
+        ).all()
+    conflicts: set[int] = set()
+    for task in tasks:
+        if task.status in TERMINAL_TASK_STATUSES:
+            continue
+        conflicts.update(target_ids & _phone_bind_target_ids(task.get_payload()))
+    return conflicts
+
+
+def create_phone_bind_task(payload: dict[str, Any]) -> dict[str, Any]:
+    selected = _phone_bind_id_list(payload, "ids")
+    fallback = _phone_bind_id_list(payload, "fallback_ids")
+    total = len(selected) if selected else max(len(fallback), 1)
+    target_ids = set(selected) | set(fallback)
+    platform = str(payload.get("platform", "chatgpt") or "chatgpt")
+    browser_mode = str(payload.get("browser_mode") or "camoufox_headed")
+    bit_profile_id = str(payload.get("bit_profile_id") or "")
+    if len(platform) > 64 or len(browser_mode) > 64 or len(bit_profile_id) > 200:
+        raise ValueError("phone-bind request metadata is too large")
+    try:
+        concurrency = int(payload.get("concurrency") or 1)
+        sms_wait_seconds = int(payload.get("sms_wait_seconds") or 30)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("phone-bind concurrency or sms_wait_seconds is invalid") from exc
+    if concurrency < 1 or concurrency > 3:
+        raise ValueError("phone-bind concurrency must be between 1 and 3")
+    if sms_wait_seconds < 30 or sms_wait_seconds > 1800:
+        raise ValueError("phone-bind sms_wait_seconds must be between 30 and 1800")
+    requested_task_id = str(payload.get("task_id") or "").strip()
+    if requested_task_id and not _PHONE_BIND_TASK_ID_PATTERN.fullmatch(requested_task_id):
+        raise ValueError("phone-bind task_id is invalid")
+    phone_lines = str(payload.get("phone_lines") or "")
+    if not phone_lines.strip():
+        raise ValueError("phone_lines is empty")
+    if len(phone_lines) > 50_000:
+        raise ValueError("phone_lines is too large")
+
+    normalized_payload = dict(payload)
+    normalized_payload.update(
+        {
+            "platform": platform,
+            "ids": selected,
+            "fallback_ids": fallback,
+            "browser_mode": browser_mode,
+            "bit_profile_id": bit_profile_id,
+            "concurrency": concurrency,
+            "sms_wait_seconds": sms_wait_seconds,
+        }
+    )
+    with _phone_bind_create_lock:
+        existing = _find_idempotent_phone_bind_task(requested_task_id, normalized_payload)
+        if existing:
+            return existing
+        conflicts = _active_phone_bind_conflicts(target_ids)
+        if conflicts:
+            rendered = ", ".join(str(item) for item in sorted(conflicts))
+            raise ValueError(f"账号已有进行中的手机绑定任务: {rendered}")
+
+        secret_ref = _store_phone_bind_secret(phone_lines)
+        persisted_payload = dict(normalized_payload)
+        persisted_payload.pop("task_id", None)
+        persisted_payload.pop("phone_lines", None)
+        persisted_payload["phone_lines_ref"] = secret_ref
+        try:
+            return create_task(
+                task_type=TASK_TYPE_PHONE_BIND,
+                platform=platform,
+                payload=persisted_payload,
+                progress_total=total,
+                task_id=requested_task_id,
+            )
+        except IntegrityError:
+            _discard_phone_bind_secret(secret_ref)
+            existing = _find_idempotent_phone_bind_task(requested_task_id, normalized_payload)
+            if existing:
+                return existing
+            raise
+        except Exception:
+            _discard_phone_bind_secret(secret_ref)
+            raise
 
 
 def create_codex_oauth_task(payload: dict[str, Any]) -> dict[str, Any]:
@@ -398,19 +774,28 @@ def append_task_event(task_id: str, message: str, *, event_type: str = "log", le
 
 def mark_incomplete_tasks_interrupted() -> None:
     interrupted_ids: list[str] = []
+    phone_bind_secret_refs: list[str] = []
     with Session(engine) as session:
-        non_terminal = [TASK_STATUS_PENDING] + list(ACTIVE_TASK_STATUSES)
+        non_terminal = list(ACTIVE_TASK_STATUSES)
         tasks = session.exec(
             select(TaskModel).where(TaskModel.status.in_(non_terminal))
         ).all()
         for task in tasks:
+            if task.status == TASK_STATUS_PAUSED and not task.started_at:
+                continue
             task.status = TASK_STATUS_INTERRUPTED
             task.error = task.error or "任务在服务重启后被中断"
             task.finished_at = _utcnow()
             task.updated_at = _utcnow()
             session.add(task)
             interrupted_ids.append(task.id)
+            if task.type == TASK_TYPE_PHONE_BIND:
+                phone_bind_secret_refs.append(
+                    str(task.get_payload().get("phone_lines_ref") or "")
+                )
         session.commit()
+    for secret_ref in phone_bind_secret_refs:
+        _discard_phone_bind_secret(secret_ref)
     for task_id in interrupted_ids:
         append_task_event(
             task_id,
@@ -427,14 +812,168 @@ def request_cancel(task_id: str) -> Optional[dict[str, Any]]:
     )
     if not task:
         return None
+    if task.type == TASK_TYPE_PHONE_BIND:
+        _discard_phone_bind_secret(str(task.get_payload().get("phone_lines_ref") or ""))
     append_task_event(task_id, "已请求取消任务", event_type="state", level="warning")
+    return serialize_task(task)
+
+
+def request_pause(task_id: str) -> Optional[dict[str, Any]]:
+    changed = False
+
+    def _pause(task: TaskModel) -> None:
+        nonlocal changed
+        if task.type != TASK_TYPE_REGISTER:
+            return
+        if task.status not in {
+            TASK_STATUS_PENDING,
+            TASK_STATUS_CLAIMED,
+            TASK_STATUS_RUNNING,
+        }:
+            return
+        changed = True
+        task.status = TASK_STATUS_PAUSED
+
+    task = _mutate_task(task_id, _pause)
+    if not task:
+        return None
+    if changed:
+        append_task_event(
+            task_id,
+            "任务已暂停；不再启动新的注册，正在执行的账号会安全完成",
+            event_type="state",
+            level="warning",
+            detail={"status": TASK_STATUS_PAUSED},
+        )
+    return serialize_task(task)
+
+
+def request_resume(task_id: str) -> Optional[dict[str, Any]]:
+    changed = False
+    queue_paused = is_registration_queue_paused()
+
+    def _resume(task: TaskModel) -> None:
+        nonlocal changed
+        if (
+            queue_paused
+            or task.type != TASK_TYPE_REGISTER
+            or task.status != TASK_STATUS_PAUSED
+        ):
+            return
+        changed = True
+        task.status = TASK_STATUS_RUNNING if task.started_at else TASK_STATUS_PENDING
+
+    task = _mutate_task(task_id, _resume)
+    if not task:
+        return None
+    if changed:
+        append_task_event(
+            task_id,
+            "任务已继续；开始调度剩余注册",
+            event_type="state",
+            detail={"status": task.status},
+        )
+    return serialize_task(task)
+
+
+def pause_registration_queue() -> dict[str, Any]:
+    config_store.set(_REGISTRATION_QUEUE_PAUSED_KEY, "1")
+    with Session(engine) as session:
+        task_ids = list(session.exec(
+            select(TaskModel.id).where(
+                TaskModel.type == TASK_TYPE_REGISTER,
+                TaskModel.status.in_([
+                    TASK_STATUS_PENDING,
+                    TASK_STATUS_CLAIMED,
+                    TASK_STATUS_RUNNING,
+                ]),
+            )
+        ).all())
+    changed = 0
+    for task_id in task_ids:
+        task = request_pause(str(task_id))
+        if task and task["status"] == TASK_STATUS_PAUSED:
+            changed += 1
+    return {**registration_queue_control(), "changed": changed}
+
+
+def resume_registration_queue() -> dict[str, Any]:
+    config_store.set(_REGISTRATION_QUEUE_PAUSED_KEY, "0")
+    with Session(engine) as session:
+        task_ids = list(session.exec(
+            select(TaskModel.id).where(
+                TaskModel.type == TASK_TYPE_REGISTER,
+                TaskModel.status == TASK_STATUS_PAUSED,
+            )
+        ).all())
+    changed = 0
+    for task_id in task_ids:
+        task = request_resume(str(task_id))
+        if task and task["status"] in {TASK_STATUS_PENDING, TASK_STATUS_RUNNING}:
+            changed += 1
+    return {**registration_queue_control(), "changed": changed}
+
+
+def cancel_registration_queue() -> dict[str, Any]:
+    # Freeze dispatch first so no pending registration can be claimed while the
+    # cancellation sweep is running. New tasks remain held until explicitly resumed.
+    config_store.set(_REGISTRATION_QUEUE_PAUSED_KEY, "1")
+    with Session(engine) as session:
+        task_ids = list(session.exec(
+            select(TaskModel.id).where(
+                TaskModel.type == TASK_TYPE_REGISTER,
+                TaskModel.status.in_([
+                    TASK_STATUS_PENDING,
+                    TASK_STATUS_CLAIMED,
+                    TASK_STATUS_RUNNING,
+                    TASK_STATUS_PAUSED,
+                    TASK_STATUS_CANCEL_REQUESTED,
+                ]),
+            )
+        ).all())
+    changed = 0
+    for task_id in task_ids:
+        before = get_task(str(task_id))
+        task = request_cancel(str(task_id))
+        if task and task["status"] != (before or {}).get("status"):
+            changed += 1
+    return {**registration_queue_control(), "changed": changed}
+
+
+def force_release_task(task_id: str) -> Optional[dict[str, Any]]:
+    released = False
+
+    def _release(task: TaskModel) -> None:
+        nonlocal released
+        if task.status in TERMINAL_TASK_STATUSES:
+            return
+        released = True
+        task.status = TASK_STATUS_CANCELLED
+        task.finished_at = _utcnow()
+        task.error = "任务已强制释放"
+
+    task = _mutate_task(task_id, _release)
+    if not task:
+        return None
+    if task.type == TASK_TYPE_PHONE_BIND:
+        _discard_phone_bind_secret(str(task.get_payload().get("phone_lines_ref") or ""))
+    if released:
+        append_task_event(
+            task_id,
+            "任务已强制释放；旧执行线程的后续写入将被忽略",
+            event_type="state",
+            level="warning",
+            detail={"status": TASK_STATUS_CANCELLED, "forced": True},
+        )
     return serialize_task(task)
 
 
 def _request_cancel_mutation(task: TaskModel) -> None:
     if task.status in TERMINAL_TASK_STATUSES:
         return
-    if task.status == TASK_STATUS_PENDING:
+    if task.status == TASK_STATUS_PENDING or (
+        task.status == TASK_STATUS_PAUSED and not task.started_at
+    ):
         task.status = TASK_STATUS_CANCELLED
         task.finished_at = _utcnow()
         task.error = task.error or "任务在开始前被取消"
@@ -447,20 +986,38 @@ def claim_next_runnable_task(
     running_platform_counts: dict[str, int] | None = None,
     busy_account_keys: set[str] | None = None,
     max_parallel_per_platform: int = 1,
+    max_parallel_by_lane: dict[str, int] | None = None,
 ) -> Optional[dict[str, Any]]:
     running_platform_counts = dict(running_platform_counts or {})
     busy_account_keys = set(busy_account_keys or set())
+    max_parallel_by_lane = dict(max_parallel_by_lane or {})
+    registration_queue_paused = is_registration_queue_paused()
     with Session(engine) as session:
         tasks = session.exec(
             select(TaskModel)
             .where(TaskModel.status == TASK_STATUS_PENDING)
             .order_by(TaskModel.created_at)
         ).all()
+        tasks.sort(
+            key=lambda item: (
+                _task_dispatch_priority(item.type, item.get_payload()),
+                item.created_at,
+                item.id,
+            )
+        )
         for task in tasks:
+            if registration_queue_paused and task.type == TASK_TYPE_REGISTER:
+                continue
             payload = task.get_payload()
             platform = task.platform or str(payload.get("platform", "") or "")
+            runtime_lane = _task_runtime_lane(task.type, platform, payload)
             account_keys = _task_account_keys(task.type, payload)
-            if platform and running_platform_counts.get(platform, 0) >= max_parallel_per_platform:
+            lane_limit = _task_runtime_lane_limit(
+                task.type,
+                payload,
+                max_parallel_by_lane.get(runtime_lane, max_parallel_per_platform),
+            )
+            if runtime_lane and running_platform_counts.get(runtime_lane, 0) >= lane_limit:
                 continue
             if account_keys and busy_account_keys.intersection(account_keys):
                 continue
@@ -469,7 +1026,12 @@ def claim_next_runnable_task(
             task.updated_at = _utcnow()
             session.add(task)
             session.commit()
-            return {"id": task.id, "platform": platform, "account_keys": account_keys}
+            return {
+                "id": task.id,
+                "platform": platform,
+                "runtime_lane": runtime_lane,
+                "account_keys": account_keys,
+            }
     return None
 
 
@@ -513,13 +1075,18 @@ class TaskLogger:
             merged_detail["subtask_id"] = sid
         if slabel and "subtask_label" not in merged_detail:
             merged_detail["subtask_label"] = slabel
-        append_task_event(
-            self.task_id,
-            message,
-            event_type=event_type,
-            level=level,
-            detail=merged_detail or None,
-        )
+        with _task_lock(self.task_id):
+            with Session(engine) as session:
+                task = session.get(TaskModel, self.task_id)
+                if not _worker_writes_allowed(task):
+                    return
+            append_task_event(
+                self.task_id,
+                message,
+                event_type=event_type,
+                level=level,
+                detail=merged_detail or None,
+            )
         prefix = f"[task:{self.task_id}]"
         if sid:
             prefix += f"[{sid}]"
@@ -527,16 +1094,47 @@ class TaskLogger:
 
     def mark_running(self) -> None:
         def _update(task: TaskModel) -> None:
+            if task.status not in {TASK_STATUS_PENDING, TASK_STATUS_CLAIMED}:
+                return
             task.status = TASK_STATUS_RUNNING
             task.started_at = task.started_at or _utcnow()
 
-        _mutate_task(self.task_id, _update)
-        self.log("任务已开始执行", event_type="state")
+        task = _mutate_task(self.task_id, _update)
+        if task and task.status == TASK_STATUS_RUNNING:
+            self.log("任务已开始执行", event_type="state")
 
     def is_cancel_requested(self) -> bool:
         with Session(engine) as session:
             task = session.get(TaskModel, self.task_id)
-            return bool(task and task.status == TASK_STATUS_CANCEL_REQUESTED)
+            return bool(
+                not task
+                or task.status == TASK_STATUS_CANCEL_REQUESTED
+                or task.status in TERMINAL_TASK_STATUSES
+            )
+
+    def is_paused(self) -> bool:
+        with Session(engine) as session:
+            task = session.get(TaskModel, self.task_id)
+            return bool(task and task.status == TASK_STATUS_PAUSED)
+
+    def wait_if_paused(self, poll_interval: float = 0.25) -> bool:
+        while self.is_paused():
+            if self.is_cancel_requested():
+                return False
+            time.sleep(max(float(poll_interval or 0.25), 0.05))
+        return not self.is_cancel_requested()
+
+    def raise_if_stopped(self) -> None:
+        if self.is_cancel_requested():
+            raise TaskExecutionStopped("任务已取消")
+
+    def save_account(self, account):
+        with _task_lock(self.task_id):
+            with Session(engine) as session:
+                task = session.get(TaskModel, self.task_id)
+                if not _worker_writes_allowed(task):
+                    raise TaskExecutionStopped("任务已取消，账号写入已阻止")
+            return save_account(account)
 
     def set_progress(self, current: int, total: Optional[int] = None) -> None:
         current = max(int(current), 0)
@@ -546,13 +1144,13 @@ class TaskLogger:
             if total is not None:
                 task.progress_total = max(int(total), 0)
 
-        _mutate_task(self.task_id, _update)
+        _mutate_task_from_worker(self.task_id, _update)
 
     def record_success(self) -> None:
         def _update(task: TaskModel) -> None:
             task.success_count += 1
 
-        _mutate_task(self.task_id, _update)
+        _mutate_task_from_worker(self.task_id, _update)
 
     def record_error(self, error: str) -> None:
         def _update(task: TaskModel) -> None:
@@ -563,7 +1161,7 @@ class TaskLogger:
             result["errors"] = errors
             task.set_result(result)
 
-        _mutate_task(self.task_id, _update)
+        _mutate_task_from_worker(self.task_id, _update)
 
     def add_cashier_url(self, url: str) -> None:
         def _update(task: TaskModel) -> None:
@@ -573,7 +1171,7 @@ class TaskLogger:
             result["cashier_urls"] = urls
             task.set_result(result)
 
-        _mutate_task(self.task_id, _update)
+        _mutate_task_from_worker(self.task_id, _update)
 
     def set_result_data(self, data: Any) -> None:
         def _update(task: TaskModel) -> None:
@@ -581,23 +1179,169 @@ class TaskLogger:
             result["data"] = data
             task.set_result(result)
 
-        _mutate_task(self.task_id, _update)
+        _mutate_task_from_worker(self.task_id, _update)
 
     def finish(self, status: str, *, error: str = "") -> None:
+        changed = False
+
         def _update(task: TaskModel) -> None:
+            nonlocal changed
+            if task.status in TERMINAL_TASK_STATUSES:
+                return
+            if task.status == TASK_STATUS_CANCEL_REQUESTED and status != TASK_STATUS_CANCELLED:
+                return
+            changed = True
             task.status = status
             task.finished_at = _utcnow()
             if error:
                 task.error = error
 
         _mutate_task(self.task_id, _update)
+        if not changed:
+            return
         event_level = "error" if status == TASK_STATUS_FAILED else ("warning" if status in {TASK_STATUS_INTERRUPTED, TASK_STATUS_CANCELLED} else "info")
-        self.log(
+        append_task_event(
+            self.task_id,
             f"任务结束: {status}",
             level=event_level,
             event_type="state",
             detail={"status": status, "error": error},
         )
+
+    def finish_failed_or_cancelled(
+        self,
+        *,
+        error: str,
+        cancel_error: str = "任务已取消",
+    ) -> None:
+        """Atomically resolve a late failure against a concurrent cancel request."""
+        outcome: dict[str, str] = {}
+
+        def _update(task: TaskModel) -> None:
+            if task.status in TERMINAL_TASK_STATUSES:
+                return
+            if task.status == TASK_STATUS_CANCEL_REQUESTED:
+                status = TASK_STATUS_CANCELLED
+                final_error = cancel_error
+            else:
+                status = TASK_STATUS_FAILED
+                final_error = error
+                task.error_count += 1
+                result = task.get_result()
+                errors = list(result.get("errors", []))
+                errors.append(error)
+                result["errors"] = errors
+                task.set_result(result)
+            task.status = status
+            task.finished_at = _utcnow()
+            task.error = final_error
+            outcome.update(status=status, error=final_error)
+
+        _mutate_task(self.task_id, _update)
+        if not outcome:
+            return
+        status = outcome["status"]
+        append_task_event(
+            self.task_id,
+            f"任务结束: {status}",
+            level="warning" if status == TASK_STATUS_CANCELLED else "error",
+            event_type="state",
+            detail={"status": status, "error": outcome["error"]},
+        )
+
+    def run_guarded_side_effect(self, action: Callable[[], Any]) -> Any:
+        """Linearize an irreversible worker side effect with cancel/release."""
+        with _task_lock(self.task_id):
+            with Session(engine) as session:
+                task = session.get(TaskModel, self.task_id)
+                if not _worker_writes_allowed(task):
+                    raise TaskExecutionStopped("任务已取消，账号写入已阻止")
+            return action()
+
+    def finish_cancelled_with_result(
+        self,
+        data: Any,
+        *,
+        success_count: int,
+        progress_current: int,
+        progress_total: int,
+        error: str = "任务已取消",
+    ) -> None:
+        """Persist completed phone-bind work while honoring the terminal write fence."""
+        changed = False
+
+        def _update(task: TaskModel) -> None:
+            nonlocal changed
+            if task.status in TERMINAL_TASK_STATUSES:
+                return
+            changed = True
+            result = task.get_result()
+            result["data"] = data
+            task.set_result(result)
+            task.success_count = max(int(task.success_count or 0), max(int(success_count), 0))
+            task.progress_current = max(
+                int(task.progress_current or 0),
+                max(int(progress_current), 0),
+            )
+            task.progress_total = max(
+                int(task.progress_total or 0),
+                max(int(progress_total), 0),
+            )
+            task.status = TASK_STATUS_CANCELLED
+            task.finished_at = _utcnow()
+            task.error = error
+
+        _mutate_task(self.task_id, _update)
+        if not changed:
+            return
+        append_task_event(
+            self.task_id,
+            f"任务结束: {TASK_STATUS_CANCELLED}",
+            level="warning",
+            event_type="state",
+            detail={"status": TASK_STATUS_CANCELLED, "error": error},
+        )
+
+    def finish_irreversible_success(self, data: Any, *, warning: str) -> bool:
+        """Complete a task whose remote mutation was already confirmed."""
+        changed = False
+
+        def _update(task: TaskModel) -> None:
+            nonlocal changed
+            if task.status in TERMINAL_TASK_STATUSES:
+                return
+            changed = True
+            result = task.get_result()
+            result["data"] = data
+            task.set_result(result)
+            task.progress_current = max(int(task.progress_total or 0), 1)
+            task.status = TASK_STATUS_SUCCEEDED
+            task.finished_at = _utcnow()
+            task.error = ""
+
+        _mutate_task(self.task_id, _update)
+        if not changed:
+            return False
+        append_task_event(
+            self.task_id,
+            warning,
+            event_type="summary",
+            level="warning",
+        )
+        append_task_event(
+            self.task_id,
+            f"任务结束: {TASK_STATUS_SUCCEEDED}",
+            event_type="state",
+            detail={"status": TASK_STATUS_SUCCEEDED, "irreversible": True},
+        )
+        return True
+
+
+def _save_account_for_task(logger, account):
+    guarded_save = getattr(logger, "save_account", None)
+    if callable(guarded_save):
+        return guarded_save(account)
+    return save_account(account)
 
 
 def _auto_push_any2api(task_logger: TaskLogger, account) -> None:
@@ -766,26 +1510,52 @@ def _build_platform_instance(platform_name: str, payload: dict[str, Any], logger
         platform.set_logger(logger.log)
     else:
         platform._log_fn = logger.log
+    if hasattr(platform, "set_cancel_checker"):
+        platform.set_cancel_checker(logger.is_cancel_requested)
     return platform
 
 
-def _run_single_account_check(account_id: int, logger: TaskLogger | None = None) -> tuple[bool, dict[str, Any]]:
+def _run_single_account_check(
+    account_id: int,
+    logger: TaskLogger | None = None,
+    *,
+    proxy_url: str | None = None,
+) -> tuple[bool, dict[str, Any]]:
     with Session(engine) as session:
         model = session.get(AccountModel, account_id)
         if not model:
             raise ValueError("账号不存在")
-        plugin = get(model.platform)(config=RegisterConfig())
+        plugin = get(model.platform)(config=RegisterConfig(proxy=proxy_url))
         account = build_platform_account(session, model)
 
     valid = plugin.check_valid(account)
+    check_overview = {}
+    if hasattr(plugin, "get_last_check_overview"):
+        check_overview = plugin.get_last_check_overview() or {}
+    check_credential_updates = {}
+    if hasattr(plugin, "get_last_check_credential_updates"):
+        candidate_updates = plugin.get_last_check_credential_updates() or {}
+        if isinstance(candidate_updates, dict):
+            check_credential_updates = {
+                key: str(candidate_updates.get(key) or "").strip()
+                for key in ("access_token", "refresh_token", "id_token", "session_token", "cookies")
+                if str(candidate_updates.get(key) or "").strip()
+            }
+    checked_at = _utcnow_iso()
     with Session(engine) as session:
         model = session.get(AccountModel, account_id)
         if model:
             model.updated_at = _utcnow()
             current_graph = load_account_graphs(session, [account_id]).get(account_id, {})
-            summary_updates = {"checked_at": _utcnow_iso(), "valid": bool(valid)}
-            if hasattr(plugin, "get_last_check_overview"):
-                summary_updates.update(plugin.get_last_check_overview() or {})
+            summary_updates = {"checked_at": checked_at, "valid": bool(valid)}
+            summary_updates.update(check_overview)
+            if check_overview.get("type_observed") is False:
+                for unobserved_plan_key in (
+                    "plan", "plan_name", "plan_state", "chips",
+                    "account_type", "account_type_raw", "account_type_source",
+                    "subscription_status", "plans",
+                ):
+                    summary_updates.pop(unobserved_plan_key, None)
             lifecycle_status = None
             if valid:
                 # **bug 修复**：原实现 ``recover_lifecycle_status_for_valid_account``
@@ -803,11 +1573,65 @@ def _run_single_account_check(account_id: int, logger: TaskLogger | None = None)
                 model,
                 lifecycle_status=lifecycle_status,
                 summary_updates=summary_updates,
+                credential_updates=check_credential_updates,
             )
             session.add(model)
             session.commit()
 
-    result = {"account_id": account_id, "valid": bool(valid), "platform": account.platform, "email": account.email}
+    result = {
+        "account_id": account_id,
+        "valid": bool(valid),
+        "availability": "available" if valid else "unavailable",
+        "platform": account.platform,
+        "email": account.email,
+        "detection_result": str(check_overview.get("detection_result") or "confirmed"),
+        "type_observed": bool(check_overview.get("type_observed", False)),
+        "plan_detection_result": str(
+            check_overview.get("plan_detection_result") or "inconclusive"
+        ),
+        "plan_authority": str(check_overview.get("plan_authority") or ""),
+        "account_type_confidence": str(
+            check_overview.get("account_type_confidence") or "none"
+        ),
+        "account_status": str(check_overview.get("account_status") or ("active" if valid else "unknown")),
+        "credential_status": str(check_overview.get("credential_status") or "unknown"),
+        "subscription_status": str(check_overview.get("subscription_status") or "unknown"),
+        "account_type": str(
+            check_overview.get("account_type")
+            or check_overview.get("plan")
+            or "unknown"
+        ),
+        "account_type_raw": str(
+            check_overview.get("account_type_raw")
+            or check_overview.get("plan_name")
+            or ""
+        ),
+        "account_type_source": str(
+            check_overview.get("account_type_source")
+            or check_overview.get("plan_source")
+            or check_overview.get("check_source")
+            or ""
+        ),
+        "status_code": str(
+            check_overview.get("status_code")
+            or check_overview.get("validity_code")
+            or "ok"
+        ),
+        "status_reason": str(
+            check_overview.get("status_reason")
+            or check_overview.get("validity_reason")
+            or "状态检测成功"
+        )[:240],
+        "status_retryable": bool(check_overview.get("status_retryable", False)),
+        "status_http": int(check_overview.get("status_http") or 0),
+        "status_evidence_path": str(check_overview.get("status_evidence_path") or "")[:120],
+        "status_source": str(
+            check_overview.get("status_source")
+            or check_overview.get("check_source")
+            or ""
+        ),
+        "status_checked_at": checked_at,
+    }
     if logger:
         logger.log(f"{account.email}: {'有效' if valid else '失效'}")
     return valid, result
@@ -825,8 +1649,25 @@ def execute_task(task_id: str) -> None:
     logger.mark_running()
 
     if logger.is_cancel_requested():
+        if task_type == TASK_TYPE_PHONE_BIND:
+            _discard_phone_bind_secret(str(payload.get("phone_lines_ref") or ""))
         logger.finish(TASK_STATUS_CANCELLED, error="任务在启动后立即被取消")
         return
+    if not logger.wait_if_paused():
+        if task_type == TASK_TYPE_PHONE_BIND:
+            _discard_phone_bind_secret(str(payload.get("phone_lines_ref") or ""))
+        logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
+        return
+
+    if task_type == TASK_TYPE_PHONE_BIND:
+        phone_lines = _take_phone_bind_secret(str(payload.get("phone_lines_ref") or ""))
+        payload = dict(payload)
+        payload.pop("phone_lines_ref", None)
+        if not phone_lines:
+            error = "临时接码凭据已失效，请重新提交任务"
+            logger.finish_failed_or_cancelled(error=error)
+            return
+        payload["phone_lines"] = phone_lines
 
     handlers: dict[str, Callable[[dict[str, Any], TaskLogger], None]] = {
         TASK_TYPE_REGISTER: _execute_register_task,
@@ -886,10 +1727,26 @@ def _resolve_registration_proxy_for_platform(
     *,
     explicit_proxy: str | None,
     proxy_getter: Callable[[], str | None],
+    allow_chatgpt_proxy: bool = False,
 ) -> str | None:
-    if str(platform_name or "").strip().lower() == "chatgpt":
+    if str(platform_name or "").strip().lower() == "chatgpt" and not allow_chatgpt_proxy:
         return None
     return explicit_proxy or proxy_getter()
+
+
+def _coerce_chatgpt_password_settings_executor(platform_name: str, payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    if str(platform_name or "").strip().lower() != "chatgpt":
+        return payload, False
+    extra = dict(payload.get("extra") or {})
+    requested = (
+        _bool_config(extra.get("set_password_after_registration"), False)
+        or _bool_config(extra.get("set_password_after_register"), False)
+    )
+    if not requested or str(payload.get("executor_type") or "").strip().lower() != "protocol":
+        return payload, False
+    coerced = dict(payload)
+    coerced["executor_type"] = "headed"
+    return coerced, True
 
 
 def _auto_followup_windsurf_payment(
@@ -945,7 +1802,7 @@ def _auto_followup_windsurf_payment(
         merged_extra = dict(getattr(account, "extra", {}) or {})
         merged_extra.update(data)
         account.extra = merged_extra
-        save_account(account)
+        _save_account_for_task(logger, account)
     cashier_url = str(data.get("cashier_url") or data.get("url") or "").strip()
     if cashier_url:
         logger.log(f"Windsurf 自动升级链接已生成: {cashier_url}")
@@ -1146,7 +2003,7 @@ def _auto_followup_chatgpt_plus_payment(
             merged_extra["account_overview"] = overview
             account.status = AccountStatus.SUBSCRIBED
         account.extra = merged_extra
-        save_account(account)
+        _save_account_for_task(logger, account)
         logger.set_result_data({
             "account_email": getattr(account, "email", ""),
             "payment": data,
@@ -1166,12 +2023,22 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     from core.proxy_pool import proxy_pool
 
     count = max(int(payload.get("count", 1) or 1), 1)
-    concurrency = min(max(int(payload.get("concurrency", 1) or 1), 1), count, 5)
+    concurrency = _bounded_registration_concurrency(payload.get("concurrency", 1), count)
     platform_name = str(payload.get("platform", ""))
     email = payload.get("email") or None
     password = payload.get("password") or None
     proxy = payload.get("proxy") or None
     extra = dict(payload.get("extra") or {})
+
+    def _is_paused() -> bool:
+        checker = getattr(logger, "is_paused", None)
+        return bool(checker()) if callable(checker) else False
+
+    def _wait_if_paused() -> bool:
+        waiter = getattr(logger, "wait_if_paused", None)
+        if callable(waiter):
+            return bool(waiter())
+        return not logger.is_cancel_requested()
 
     # 强校验：ChatGPT Plus 自动支付链接 + sms_pool 模式下，**每个并发线程
     # 独占一条 SMS 号**——所以数量约束是 ``len(pool) >= concurrency``，**不是**
@@ -1238,6 +2105,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
         platform_name,
         explicit_proxy=proxy,
         proxy_getter=lambda: None,
+        allow_chatgpt_proxy=_bool_config(extra.get("allow_chatgpt_registration_proxy"), False),
     )
 
     logger.set_progress(0, progress_total)
@@ -1261,6 +2129,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
     # concurrent initialization issues (e.g. MoeMail auto-registering
     # multiple provider accounts simultaneously).
     shared_mailbox = None
+    mailbox_attempt_capacity: int | None = None
     try:
         from core.base_identity import normalize_identity_provider
         from core.base_mailbox import create_mailbox
@@ -1275,6 +2144,17 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 extra=extra,
                 proxy=registration_base_proxy or None,
             )
+            available_count = getattr(shared_mailbox, "available_count", None)
+            if callable(available_count):
+                available_count = available_count()
+            if available_count is not None:
+                available_count = int(available_count)
+                mailbox_attempt_capacity = available_count
+                if count > available_count:
+                    raise RuntimeError(
+                        f"链接取件邮箱池数量不足：注册数量 {count}，有效邮箱仅 {available_count} 条"
+                    )
+                logger.log(f"链接取件邮箱池已加载 {available_count} 条，本次注册使用 {count} 条")
     except Exception as exc:
         logger.log(f"邮箱初始化失败: {exc}", level="error")
         logger.finish(TASK_STATUS_FAILED, error=f"邮箱初始化失败: {exc}")
@@ -1349,6 +2229,7 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             platform_name,
             explicit_proxy=proxy,
             proxy_getter=proxy_pool.get_next,
+            allow_chatgpt_proxy=_bool_config(extra.get("allow_chatgpt_registration_proxy"), False),
         )
         # 短链物理复用（CtfGptPlus / PayPal）：注册和打开短链必须同一浏览器。
         # 把 post_register 回调 + backend_config 注入 config.extra，让注册器在
@@ -1401,11 +2282,23 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 f"短链物理复用：注册+打开短链+PayPal 付款将在同一浏览器"
                 f"（注册执行器={_reuse_executor}, 浏览器={_ckmode}）里完成"
             )
-        if platform_name == "chatgpt":
+        _build_payload, password_executor_coerced = _coerce_chatgpt_password_settings_executor(
+            platform_name,
+            _build_payload,
+        )
+        if password_executor_coerced:
+            logger.log("注册后设置密码需要复用 ChatGPT Security 页面，已将本次注册执行器从 protocol 切换为 headed")
+        workspace_extra = dict(_build_payload.get("extra") or {})
+        workspace_options = dict(workspace_extra.get("chatgpt_workspace_join") or {})
+        workspace_requested = (
+            _bool_config(workspace_extra.get("auto_chatgpt_workspace_join"), False)
+            or _bool_config(workspace_options.get("enabled"), False)
+        )
+        if platform_name == "chatgpt" and workspace_requested:
             try:
                 from platforms.chatgpt.workspace_join import workspace_join_enabled
 
-                if workspace_join_enabled(dict(_build_payload.get("extra") or {})):
+                if workspace_join_enabled(workspace_extra):
                     current_executor = str(_build_payload.get("executor_type") or "").strip().lower()
                     if current_executor == "protocol":
                         _build_payload = dict(_build_payload)
@@ -1424,9 +2317,9 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             else:
                 logger.log(f"开始注册第 {index + 1}/{count} 个账号")
             if resolved_proxy:
-                logger.log(f"使用代理: {resolved_proxy}")
+                logger.log(f"使用代理: {_mask_proxy_for_log(resolved_proxy)}")
             account = platform.register(email=email, password=password)
-            save_account(account)
+            _save_account_for_task(logger, account)
             workspace_join_error = _chatgpt_workspace_join_failure(account)
             if workspace_join_error:
                 logger.record_error(workspace_join_error)
@@ -1547,6 +2440,19 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
                 except Exception:
                     pass
 
+    def _do_one_with_execution_slot(index: int) -> bool | str:
+        while True:
+            if logger.is_cancel_requested():
+                return "__cancel_requested__"
+            if _is_paused() and not _wait_if_paused():
+                return "__cancel_requested__"
+            if _registration_execution_slots.acquire(timeout=0.25):
+                break
+        try:
+            return _do_one(index)
+        finally:
+            _registration_execution_slots.release()
+
     try:
         submitted = 0
         completed = 0
@@ -1565,6 +2471,8 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             max_attempts = max(
                 count if not herosms_enabled else max_success * 3, 1
             )
+        if mailbox_attempt_capacity is not None:
+            max_attempts = min(max_attempts, mailbox_attempt_capacity)
 
         def _hero_phone_alive() -> bool:
             if not (herosms_enabled and hero_reuse_to_max):
@@ -1614,33 +2522,39 @@ def _execute_register_task(payload: dict[str, Any], logger: TaskLogger) -> None:
             return _hero_phone_alive()
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
-            while _should_submit_more() and len(futures) < concurrency:
-                futures[pool.submit(_do_one, submitted)] = submitted
-                submitted += 1
-
-            while futures:
-                done, _ = wait(set(futures.keys()), return_when=FIRST_COMPLETED)
-                for future in done:
-                    futures.pop(future, None)
-                    result = future.result()
-                    completed += 1
-                    if result is True:
-                        success += 1
-                    elif result != "__cancel_requested__":
-                        errors.append(str(result))
-                    logger.set_progress(
-                        min(
-                            success
-                            if (herosms_enabled or chatgpt_plus_must_succeed)
-                            else completed,
-                            progress_total,
-                        ),
-                        progress_total,
-                    )
-                while _should_submit_more() and len(futures) < concurrency:
-                    futures[pool.submit(_do_one, submitted)] = submitted
+            while True:
+                while (
+                    not _is_paused()
+                    and _should_submit_more()
+                    and len(futures) < concurrency
+                ):
+                    futures[pool.submit(_do_one_with_execution_slot, submitted)] = submitted
                     submitted += 1
-                if logger.is_cancel_requested() and not futures:
+
+                if futures:
+                    done, _ = wait(set(futures.keys()), return_when=FIRST_COMPLETED)
+                    for future in done:
+                        futures.pop(future, None)
+                        result = future.result()
+                        completed += 1
+                        if result is True:
+                            success += 1
+                        elif result != "__cancel_requested__":
+                            errors.append(str(result))
+                        logger.set_progress(
+                            min(
+                                success
+                                if (herosms_enabled or chatgpt_plus_must_succeed)
+                                else completed,
+                                progress_total,
+                            ),
+                            progress_total,
+                        )
+                    continue
+
+                if logger.is_cancel_requested() or not _should_submit_more():
+                    break
+                if not _wait_if_paused():
                     break
     except Exception as exc:
         logger.log(f"致命错误: {exc}", level="error")
@@ -1685,7 +2599,29 @@ def _execute_platform_action_task(payload: dict[str, Any], logger: TaskLogger) -
         log_fn=logger.log,
         cancel_check=logger.is_cancel_requested,
     )
-    if logger.is_cancel_requested() or str(result.error or "") == "任务已取消":
+    password_committed = bool(
+        action_id == "set_password"
+        and result.ok
+        and isinstance(result.data, dict)
+        and result.data.get("password_status") == "configured"
+        and result.data.get("password_source") == "settings"
+        and result.data.get("password_verification")
+        in {"success_url", "password_login_reconciled"}
+    )
+    cancel_after_action = logger.is_cancel_requested()
+    if cancel_after_action and password_committed:
+        warning = str((result.data or {}).get("message") or "").strip() or (
+            "密码已设置，迟到取消请求未回滚已生效密码"
+        )
+        finisher = getattr(logger, "finish_irreversible_success", None)
+        if callable(finisher):
+            finisher(result.data, warning=warning)
+        else:
+            logger.set_result_data(result.data)
+            logger.set_progress(1, 1)
+            logger.finish(TASK_STATUS_SUCCEEDED)
+        return
+    if cancel_after_action or str(result.error or "") == "任务已取消":
         logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
         return
     if not result.ok:
@@ -1723,6 +2659,8 @@ def _execute_phone_bind_task(payload: dict[str, Any], logger: TaskLogger) -> Non
             bit_profile_id=str(payload.get("bit_profile_id") or ""),
             concurrency=max(int(payload.get("concurrency") or 1), 1),
             log_fn=logger.log,
+            cancel_check=logger.is_cancel_requested,
+            sms_wait_seconds=min(max(int(payload.get("sms_wait_seconds") or 30), 30), 1800),
         )
     except ValueError as exc:
         logger.record_error(str(exc))
@@ -1735,9 +2673,27 @@ def _execute_phone_bind_task(payload: dict[str, Any], logger: TaskLogger) -> Non
 
     for _ in range(int(result.get("success_count") or 0)):
         logger.record_success()
+
+    if logger.is_cancel_requested() or result.get("cancelled"):
+        done = int(result.get("total") or 0)
+        finish_cancelled = getattr(logger, "finish_cancelled_with_result", None)
+        if callable(finish_cancelled):
+            finish_cancelled(
+                result,
+                success_count=int(result.get("success_count") or 0),
+                progress_current=done,
+                progress_total=total,
+                error="任务已取消",
+            )
+        else:
+            logger.set_result_data(result)
+            logger.set_progress(done, total)
+            logger.finish(TASK_STATUS_CANCELLED, error="任务已取消")
+        return
+
     for item in result.get("results") or []:
         if item.get("ok"):
-            logger.log(f"✓ 绑定成功: {item.get('email')} -> {item.get('phone')}")
+            logger.log(f"✓ 绑定成功: {item.get('email')} -> {_mask_phone_for_log(item.get('phone'))}")
         else:
             error = str(item.get("error") or "unknown error")
             logger.record_error(error)
@@ -2196,10 +3152,9 @@ def _execute_gopay_pay_chatgpt_task(payload: dict[str, Any], logger: TaskLogger)
             )
             return
         register_extra = dict(payload.get("register_extra") or {})
-        # 注册阶段也按任务并发数并行（之前是串行 for 循环，导致 10 个号一个
-        # 一个排队注册）。并发上限 = min(payload.concurrency, register_count)。
-        register_concurrency = min(
-            max(int(payload.get("concurrency") or 1), 1), register_count
+        # 注册阶段也按任务并发数并行；所有入口共享全局 5 槽上限。
+        register_concurrency = _bounded_registration_concurrency(
+            payload.get("concurrency"), register_count
         )
         # 短链模式：注册浏览器物理复用——在同一浏览器里注册→拿短链→抓 midtrans。
         _short_link_early = payload.get("use_short_link")
@@ -2497,7 +3452,7 @@ def _register_chatgpt_shortlink_grab_for_gopay(
         "captcha_solver": str(register_extra.get("captcha_solver") or "auto"),
         "extra": dict(register_extra or {}),
     }
-    concurrency = min(max(int(concurrency or 1), 1), max(int(register_count), 1))
+    concurrency = _bounded_registration_concurrency(concurrency, register_count)
 
     results: list[dict[str, Any]] = []
     results_lock = threading.Lock()
@@ -2553,8 +3508,9 @@ def _register_chatgpt_shortlink_grab_for_gopay(
             platform = _build_platform_instance(
                 "chatgpt", slot_payload, logger, resolved_proxy=resolved_proxy,
             )
-            account = platform.register()
-            save_account(account)
+            with _registration_execution_slot(logger.is_cancel_requested):
+                account = platform.register()
+            _save_account_for_task(logger, account)
             with Session(engine) as session:
                 fresh = session.exec(
                     select(AccountModel)
@@ -2622,7 +3578,7 @@ def _register_chatgpt_accounts_for_gopay(
         "captcha_solver": str(register_extra.get("captcha_solver") or "auto"),
         "extra": dict(register_extra or {}),
     }
-    concurrency = min(max(int(concurrency or 1), 1), max(int(register_count), 1))
+    concurrency = _bounded_registration_concurrency(concurrency, register_count)
 
     new_ids: list[int] = []
     new_ids_lock = threading.Lock()
@@ -2640,8 +3596,9 @@ def _register_chatgpt_accounts_for_gopay(
             platform = _build_platform_instance(
                 "chatgpt", payload, logger, resolved_proxy=resolved_proxy
             )
-            account = platform.register()
-            save_account(account)
+            with _registration_execution_slot(logger.is_cancel_requested):
+                account = platform.register()
+            _save_account_for_task(logger, account)
             _mark_outlook_mailbox_event(getattr(platform, "mailbox", None), account, "registration_success", logger)
             # save_account 返回的 model 出 session 即 detached，访问 .id 会抛
             # DetachedInstanceError。用 email 重新查一次拿稳定 id。

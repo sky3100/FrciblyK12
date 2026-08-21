@@ -6,7 +6,15 @@ __pycache__/
 *.pyo
 .git/
 data/
+account_manager.db
 static/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
+.env
+.env.*
+.deploy-password
+deploy-build.pid
+deploy-build.log
+docker-compose.override.yml

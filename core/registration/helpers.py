@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import threading
+import time
 from typing import Any
 
 from core.base_sms import create_phone_callbacks
@@ -57,17 +60,70 @@ def build_otp_callback(
     if not mailbox or not mail_acct:
         return None
 
+    seen_ids = set(getattr(ctx.identity, "before_ids", set()) or set())
+    stop_wait = threading.Event()
+
+    def raise_if_cancelled() -> None:
+        checker = getattr(ctx.platform, "raise_if_cancelled", None)
+        if callable(checker):
+            checker()
+
+    def refresh_baseline(*, strict: bool = False):
+        if stop_wait.is_set():
+            return set(seen_ids)
+        raise_if_cancelled()
+        getter_name = "get_current_ids_strict" if strict else "get_current_ids"
+        getter = getattr(mailbox, getter_name, None)
+        if not callable(getter):
+            if strict:
+                raise RuntimeError("刷新验证码邮件基线失败: mailbox 不支持严格邮件快照")
+            return set(seen_ids)
+        try:
+            current_ids = set(getter(mail_acct) or set())
+        except Exception as exc:
+            if strict:
+                raise RuntimeError(f"刷新验证码邮件基线失败: {exc}") from exc
+            ctx.log(f"刷新验证码邮件基线失败，继续使用现有基线: {exc}")
+            return set(seen_ids)
+        seen_ids.update(current_ids)
+        if stop_wait.is_set():
+            return set(seen_ids)
+        raise_if_cancelled()
+        return set(seen_ids)
+
     def otp_cb():
         ctx.log(wait_message)
-        kwargs = {"keyword": keyword, "before_ids": getattr(ctx.identity, "before_ids", set())}
-        if timeout is not None:
-            kwargs["timeout"] = timeout
-        if code_pattern:
-            kwargs["code_pattern"] = code_pattern
-        code = mailbox.wait_for_code(mail_acct, **kwargs)
-        if code:
-            ctx.log(f"{success_label}: {code}")
-        return code
+        total_timeout = max(int(timeout if timeout is not None else 120), 1)
+        deadline = time.monotonic() + total_timeout
+        while True:
+            if stop_wait.is_set():
+                return ""
+            raise_if_cancelled()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return ""
+            kwargs = {
+                "keyword": keyword,
+                "before_ids": set(seen_ids),
+                "timeout": max(1, min(5, math.ceil(remaining))),
+            }
+            if code_pattern:
+                kwargs["code_pattern"] = code_pattern
+            try:
+                code = mailbox.wait_for_code(mail_acct, **kwargs)
+            except TimeoutError:
+                code = ""
+            if stop_wait.is_set():
+                return ""
+            raise_if_cancelled()
+            if code:
+                ctx.log(f"{success_label}已获取")
+                refresh_baseline()
+                return code
+            stop_wait.wait(min(0.2, max(deadline - time.monotonic(), 0.0)))
+
+    otp_cb.refresh_baseline = refresh_baseline
+    otp_cb.cancel_wait = stop_wait.set
 
     return otp_cb
 
@@ -77,6 +133,15 @@ def build_phone_callbacks(ctx: RegistrationContext, *, service: str | None = Non
     from infrastructure.provider_settings_repository import ProviderSettingsRepository
 
     extra = ctx.extra
+    phone_policy = str(extra.get("phone_verification_policy") or "").strip().lower()
+    email_only = any(
+        str(extra.get(key) or "").strip().lower() in {"1", "true", "yes", "on"}
+        for key in ("email_only_registration", "disable_phone_verification")
+    )
+    if phone_policy in {"forbid", "disabled", "email_only"} or email_only:
+        ctx.log("[SMS] 已启用仅邮箱注册模式，phone_callback=None，不读取全局 SMS provider")
+        return None, None
+
     requested_provider_key = str(
         extra.get("sms_provider")
         or extra.get("phone_provider")

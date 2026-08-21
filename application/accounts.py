@@ -39,6 +39,28 @@ def _parse_csv_row(raw: str) -> list[str]:
     return next(csv.reader([raw]))
 
 
+def _mask_inbox_secret(value: object) -> str:
+    text = str(value or "")
+    if len(text) <= 8:
+        return "*" * len(text)
+    return f"{text[:4]}...{text[-4:]}"
+
+
+def _sanitize_provider_accounts(items: list[dict] | None) -> list[dict]:
+    sanitized: list[dict] = []
+    for raw_item in items or []:
+        item = dict(raw_item or {})
+        if str(item.get("provider_name") or "") == "dispose_inbox_link":
+            credentials = dict(item.get("credentials") or {})
+            if "inbox_key" in credentials:
+                credentials["inbox_key"] = _mask_inbox_secret(credentials["inbox_key"])
+            if "inbox_link" in credentials:
+                credentials["inbox_link"] = _mask_inbox_secret(credentials["inbox_link"])
+            item["credentials"] = credentials
+        sanitized.append(item)
+    return sanitized
+
+
 class AccountsService:
     def __init__(self, repository: AccountsRepository | None = None):
         self.repository = repository or AccountsRepository()
@@ -152,7 +174,7 @@ class AccountsService:
             "overview": item.overview,
             "display_summary": item.display_summary,
             "credentials": item.credentials,
-            "provider_accounts": item.provider_accounts,
+            "provider_accounts": _sanitize_provider_accounts(item.provider_accounts),
             "provider_resources": item.provider_resources,
             "created_at": serialize_datetime(item.created_at),
             "updated_at": serialize_datetime(item.updated_at),

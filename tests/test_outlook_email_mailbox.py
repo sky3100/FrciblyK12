@@ -189,7 +189,7 @@ def test_outlook_email_filters_before_ids_and_extracts_code(monkeypatch):
         email_top="10",
     )
     account = mailbox.get_email()
-    before_ids = mailbox.get_current_ids(account)
+    before_ids = mailbox.get_current_ids_strict(account)
 
     code = mailbox.wait_for_code(account, keyword="OpenAI", before_ids=before_ids, timeout=1)
 

@@ -427,8 +427,11 @@ class OutlookEmailMailbox(BaseMailbox):
             items = payload.get("items") if isinstance(payload.get("items"), list) else []
         return [item for item in items if isinstance(item, dict)]
 
-    def get_current_ids(self, account: MailboxAccount) -> set:
+    def get_current_ids_strict(self, account: MailboxAccount) -> set:
         return {self._message_id(mail) for mail in self._list_emails(account) if self._message_id(mail)}
+
+    def get_current_ids(self, account: MailboxAccount) -> set:
+        return self.get_current_ids_strict(account)
 
     def _matches_keyword(self, mail: dict[str, Any], runtime_keyword: str = "") -> bool:
         text = self._message_text(mail).lower()

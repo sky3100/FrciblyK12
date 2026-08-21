@@ -15,16 +15,12 @@ _TEST_DB_PATH = _tmp.name
 os.environ["ACCOUNT_MANAGER_DATABASE_URL"] = f"sqlite:///{_TEST_DB_PATH}"
 
 import pytest
-from sqlmodel import SQLModel, create_engine
+from sqlmodel import SQLModel
 
 # Patch the engine before the app is created
 from core import db as _db_module
 
-_db_module.engine = create_engine(
-    f"sqlite:///{_TEST_DB_PATH}",
-    echo=False,
-    connect_args={"check_same_thread": False},
-)
+_db_module.engine = _db_module.create_database_engine(f"sqlite:///{_TEST_DB_PATH}")
 
 
 @pytest.fixture(autouse=True)
@@ -49,7 +45,13 @@ from fastapi.testclient import TestClient
 
 def pytest_sessionfinish(session, exitstatus):
     """Clean up temp DB file."""
+    _db_module.engine.dispose()
     try:
         os.unlink(_TEST_DB_PATH)
     except OSError:
         pass
+    for suffix in ("-wal", "-shm"):
+        try:
+            os.unlink(f"{_TEST_DB_PATH}{suffix}")
+        except OSError:
+            pass

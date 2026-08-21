@@ -65,6 +65,134 @@ def _mask_proxy(proxy: str | None) -> str:
     return f"{scheme}{sep}***@{host}" if sep else f"***@{host}"
 
 
+def _fetch_authenticated_session_status_details(account: Account, proxy: str | None = None) -> dict:
+    """Confirm a web session when bearer-only account APIs return no conclusion."""
+    from curl_cffi import requests as cffi_requests
+    from platforms.chatgpt.oauth import _jwt_claims_no_verify
+    from platforms.chatgpt.payment import _recognized_subscription_plan
+
+    extra = dict(account.extra or {})
+    session_token = str(extra.get("session_token") or extra.get("sessionToken") or "").strip()
+    if not session_token:
+        raise ValueError("账号缺少 session_token")
+
+    stored_cookies = str(extra.get("cookies") or extra.get("cookie") or "").strip()
+    payload = None
+    last_error: Exception | None = None
+    cookie_headers = [stored_cookies, ""] if stored_cookies else [""]
+    for cookie_header in cookie_headers:
+        client = cffi_requests.Session(impersonate="chrome120", proxy=proxy)
+        client.cookies.set(
+            "__Secure-next-auth.session-token",
+            session_token,
+            domain=".chatgpt.com",
+            path="/",
+        )
+        try:
+            response = client.get(
+                "https://chatgpt.com/api/auth/session",
+                headers={
+                    "accept": "application/json",
+                    **({"cookie": cookie_header} if cookie_header else {}),
+                },
+                timeout=20,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            break
+        except Exception as exc:
+            last_error = exc
+    if payload is None:
+        raise last_error or RuntimeError("账号会话检测失败")
+    if not isinstance(payload, dict):
+        raise ValueError("账号会话检测响应格式异常")
+    user = payload.get("user")
+    access_token = str(payload.get("accessToken") or "").strip()
+    if not isinstance(user, dict) or not access_token:
+        raise ValueError("账号会话未返回已认证身份")
+
+    claims = _jwt_claims_no_verify(access_token)
+    auth_claims = claims.get("https://api.openai.com/auth")
+    if not isinstance(auth_claims, dict):
+        raise ValueError("账号会话 Token 缺少身份声明")
+    try:
+        expires_at = int(claims.get("exp") or 0)
+    except (TypeError, ValueError):
+        expires_at = 0
+    if expires_at and expires_at <= int(time.time()):
+        raise ValueError("账号会话返回了过期 Token")
+
+    expected_email = str(account.email or "").strip().lower()
+    session_emails = {
+        str(user.get("email") or "").strip().lower(),
+        str(claims.get("email") or "").strip().lower(),
+    }
+    session_emails.discard("")
+    if not expected_email or expected_email not in session_emails:
+        raise ValueError("账号会话身份与本地邮箱不匹配")
+
+    expected_account_id = str(
+        extra.get("account_id") or extra.get("accountId") or account.user_id or ""
+    ).strip()
+    actual_account_id = str(auth_claims.get("chatgpt_account_id") or "").strip()
+    if expected_account_id and actual_account_id != expected_account_id:
+        raise ValueError("账号会话身份与本地 workspace 不匹配")
+
+    existing_overview = extra.get("account_overview")
+    existing_overview = existing_overview if isinstance(existing_overview, dict) else {}
+    existing_plan = str(
+        existing_overview.get("plan_override")
+        or existing_overview.get("account_type")
+        or existing_overview.get("plan_name")
+        or existing_overview.get("plan")
+        or ""
+    ).strip().lower()
+    raw_plan = str(auth_claims.get("chatgpt_plan_type") or "").strip().lower()
+    plan_source = "session_jwt"
+    detected_plan = _recognized_subscription_plan(raw_plan) or "unknown"
+    paid_plans = {"plus", "pro", "go", "team", "business", "enterprise", "edu", "trial"}
+    plan_inferred = detected_plan in paid_plans
+    type_observed = False
+    if plan_inferred:
+        status = detected_plan
+        account_type_raw = raw_plan
+    else:
+        status = existing_plan if existing_plan in ({"free"} | paid_plans) else "unknown"
+        account_type_raw = existing_plan if status != "unknown" else ""
+        if existing_plan in paid_plans:
+            plan_source = "last_confirmed_paid_plan"
+        elif existing_plan == "free":
+            plan_source = "last_confirmed_plan"
+        elif detected_plan == "free":
+            plan_source = "session_jwt_free_unconfirmed"
+        else:
+            plan_source = "not_detected"
+    return {
+        "status": status,
+        "account_type": status,
+        "account_type_raw": account_type_raw,
+        "account_type_source": plan_source,
+        "type_observed": type_observed,
+        "plan_detection_result": "inferred" if plan_inferred else "inconclusive",
+        "plan_authority": "jwt" if plan_inferred else "last_known",
+        "account_type_confidence": "low" if plan_inferred else "none",
+        "account_status": "active",
+        "credential_status": "valid",
+        "subscription_status": "unknown",
+        "detection_result": "confirmed",
+        "status_code": "plan_inferred_from_token" if plan_inferred else "plan_not_confirmed",
+        "status_reason": (
+            "登录会话有效，JWT 套餐声明仅作推测，等待实时接口确认"
+            if plan_inferred else "登录会话有效，但 JWT/历史值不能确认当前套餐"
+        ),
+        "status_retryable": True,
+        "source": "api/auth/session+jwt",
+        "session_valid": True,
+        "plan_source": plan_source,
+        "_credential_updates": {"access_token": access_token},
+    }
+
+
 def _build_checkout_har_path(email: str) -> str:
     """为 Camoufox checkout 生成 HAR 文件路径：tools/captures/checkout-<ts>-<email-slug>.har"""
     project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -83,6 +211,52 @@ def _build_get_rt_har_path(email: str) -> str:
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(email or "anon")).strip("_") or "anon"
     return os.path.join(capture_dir, f"get-rt-{timestamp}-{slug}.har")
+
+
+def _exception_chain(error: Exception | None) -> list[Exception]:
+    result: list[Exception] = []
+    seen: set[int] = set()
+    current = error
+    while isinstance(current, Exception) and id(current) not in seen:
+        seen.add(id(current))
+        result.append(current)
+        current = current.__cause__ or current.__context__
+    return result
+
+
+def _classify_inconclusive_check(errors: list[Exception], error_type):
+    flattened = [item for error in errors for item in _exception_chain(error)]
+    for error in reversed(flattened):
+        code = str(getattr(error, "code", "") or "").strip()
+        reason = str(getattr(error, "reason", "") or "").strip()
+        if code and reason:
+            return error_type(
+                code=code,
+                reason=reason[:240],
+                source=str(getattr(error, "source", "") or "")[:100],
+                retryable=bool(getattr(error, "retryable", True)),
+                http_status=int(getattr(error, "http_status", 0) or 0),
+                evidence_path=str(getattr(error, "evidence_path", "") or "")[:120],
+            )
+
+    text = " ".join(str(error) for error in flattened).lower()
+    if re.search(r"timeout|timed out|超时|abort", text):
+        code, reason = "check_timeout", "状态检测超时，已保留上次结果"
+    elif re.search(r"429|rate.?limit|too many|限流|请求过多", text):
+        code, reason = "rate_limited", "状态检测请求频率受限，已保留上次结果"
+    elif re.search(r"cloudflare|challenge|captcha|<!doctype|<html", text):
+        code, reason = "challenge_page", "上游返回了验证页面，已保留上次结果"
+    elif re.search(r"proxy|代理", text):
+        code, reason = "proxy_unavailable", "账号代理暂时不可用，已保留上次结果"
+    elif re.search(r"401|403|unauthori|forbidden|授权", text):
+        code, reason = "auth_unauthorized_unconfirmed", "授权失败但证据不足，已保留上次结果"
+    elif re.search(r"5\d\d|upstream|service unavailable", text):
+        code, reason = "upstream_unavailable", "上游服务暂时不可用，已保留上次结果"
+    elif re.search(r"network|connect|socket|dns|tls|ssl|网络", text):
+        code, reason = "network_error", "状态检测网络异常，已保留上次结果"
+    else:
+        code, reason = "check_inconclusive", "状态检测未得出可靠结论，已保留上次结果"
+    return error_type(code=code, reason=reason, source="chatgpt/status-check")
 
 
 def _run_sync_checkout_isolated(checkout_fn, **kwargs):
@@ -155,6 +329,17 @@ def _generate_chatgpt_registration_password(length: int = 16) -> str:
     return "".join(required)
 
 
+def _validate_password_action_candidate(value: str) -> str:
+    password = str(value or "")
+    if password != password.strip():
+        raise ValueError("密码首尾不能包含空白字符")
+    if not 12 <= len(password) <= 128:
+        raise ValueError("密码长度必须为 12 到 128 个字符")
+    if any(ord(char) < 32 or ord(char) == 127 for char in password):
+        raise ValueError("密码不能包含控制字符")
+    return password
+
+
 @register
 class ChatGPTPlatform(BasePlatform):
     name = "chatgpt"
@@ -181,8 +366,18 @@ class ChatGPTPlatform(BasePlatform):
 
     def check_valid(self, account: Account) -> bool:
         self._last_check_overview = {}
+        self._last_check_credential_updates = {}
+        last_error: Exception | None = None
+        check_errors: list[Exception] = []
+        inconclusive_error_type = None
         try:
-            from platforms.chatgpt.payment import fetch_subscription_status_details
+            from platforms.chatgpt.payment import (
+                ConclusiveAccountStatusError,
+                StatusCheckInconclusiveError,
+                _recognized_subscription_plan,
+                fetch_subscription_status_details,
+            )
+            inconclusive_error_type = StatusCheckInconclusiveError
             from core.proxy_pool import proxy_pool
             class _A: pass
             a = _A()
@@ -190,6 +385,9 @@ class ChatGPTPlatform(BasePlatform):
             a.access_token = extra.get("access_token") or account.token
             a.id_token = extra.get("id_token", "")
             a.cookies = extra.get("cookies", "")
+            a.session_token = extra.get("session_token", "")
+            a.email = getattr(account, "email", "")
+            a.user_id = getattr(account, "user_id", "")
             a.extra = extra
 
             region = str(getattr(account, "region", "") or extra.get("region", "") or "").strip()
@@ -205,53 +403,414 @@ class ChatGPTPlatform(BasePlatform):
 
             for proxy, should_report in proxy_candidates:
                 try:
-                    details = fetch_subscription_status_details(a, proxy=proxy)
+                    try:
+                        details = fetch_subscription_status_details(a, proxy=proxy)
+                        detected_type = str(
+                            details.get("account_type") or details.get("status") or ""
+                        ).strip().lower()
+                        if (
+                            detected_type == "free"
+                            and details.get("type_observed") is True
+                            and a.session_token
+                        ):
+                            session_refresh = None
+                            try:
+                                session_refresh = _fetch_authenticated_session_status_details(
+                                    account,
+                                    proxy=proxy,
+                                )
+                            except Exception as session_refresh_error:
+                                check_errors.append(session_refresh_error)
+                            if session_refresh is not None:
+                                credential_updates = session_refresh.get("_credential_updates")
+                                credential_updates = (
+                                    credential_updates if isinstance(credential_updates, dict) else {}
+                                )
+                                fresh_access_token = str(
+                                    credential_updates.get("access_token") or ""
+                                ).strip()
+                                if fresh_access_token and fresh_access_token != a.access_token:
+                                    self._last_check_credential_updates["access_token"] = fresh_access_token
+                                    a.access_token = fresh_access_token
+                                    try:
+                                        refreshed_details = fetch_subscription_status_details(a, proxy=proxy)
+                                    except ConclusiveAccountStatusError:
+                                        raise
+                                    except Exception as refreshed_api_error:
+                                        check_errors.append(refreshed_api_error)
+                                    else:
+                                        details = refreshed_details
+                    except ConclusiveAccountStatusError as status_error:
+                        session_details = None
+                        if status_error.credential_state in {"expired", "revoked"}:
+                            try:
+                                session_details = _fetch_authenticated_session_status_details(
+                                    account,
+                                    proxy=proxy,
+                                )
+                            except Exception as session_error:
+                                check_errors.append(session_error)
+                        if session_details is not None:
+                            check_errors.append(status_error)
+                            details = dict(session_details)
+                            credential_updates = details.pop("_credential_updates", {})
+                            credential_updates = (
+                                credential_updates if isinstance(credential_updates, dict) else {}
+                            )
+                            fresh_access_token = str(
+                                credential_updates.get("access_token") or ""
+                            ).strip()
+                            if fresh_access_token:
+                                self._last_check_credential_updates["access_token"] = fresh_access_token
+                                a.access_token = fresh_access_token
+                                try:
+                                    details = fetch_subscription_status_details(a, proxy=proxy)
+                                except Exception as refreshed_api_error:
+                                    check_errors.append(refreshed_api_error)
+                                    details = dict(session_details)
+                                    details.pop("_credential_updates", None)
+                            if details.get("source") == "api/auth/session+jwt":
+                                details.update(
+                                    {
+                                        "detection_result": "inconclusive",
+                                        "credential_status": "valid",
+                                        "status_code": "access_token_refresh_required",
+                                        "status_reason": "网页登录会话仍有效，已自动保存最新 Access Token；等待实时套餐接口确认",
+                                        "status_retryable": True,
+                                        "plan_status_source": status_error.source,
+                                        "status_http": status_error.http_status,
+                                        "status_evidence_path": status_error.evidence_path,
+                                        "access_token_status": status_error.credential_state,
+                                    }
+                                )
+                        else:
+                            if proxy:
+                                check_errors.append(status_error)
+                                raise status_error
+                            existing_overview = extra.get("account_overview")
+                            existing_overview = existing_overview if isinstance(existing_overview, dict) else {}
+                            existing_plan = str(
+                                existing_overview.get("plan_override")
+                                or existing_overview.get("plan_name")
+                                or existing_overview.get("plan")
+                                or "unknown"
+                            ).strip().lower()
+                            self._last_check_overview = {
+                                "plan": existing_plan,
+                                "plan_name": existing_plan,
+                                "plan_state": str(existing_overview.get("plan_state") or "unknown"),
+                                "chips": list(existing_overview.get("chips") or []),
+                                "check_source": status_error.source,
+                                "status_source": status_error.source,
+                                "detection_result": "confirmed",
+                                "account_status": status_error.account_state,
+                                "credential_status": status_error.credential_state,
+                                "subscription_status": str(
+                                    existing_overview.get("subscription_status") or "unknown"
+                                ),
+                                "account_type": existing_plan,
+                                "account_type_raw": str(
+                                    existing_overview.get("account_type_raw") or existing_plan
+                                ),
+                                "account_type_source": str(
+                                    existing_overview.get("account_type_source") or "last_confirmed"
+                                ),
+                                "type_observed": False,
+                                "plan_detection_result": "inconclusive",
+                                "plan_authority": "last_known",
+                                "account_type_confidence": "none",
+                                "status_code": status_error.code,
+                                "status_reason": status_error.reason,
+                                "status_retryable": False,
+                                "status_http": status_error.http_status,
+                                "status_evidence_path": status_error.evidence_path,
+                                "validity_code": status_error.code,
+                                "validity_reason": status_error.reason,
+                            }
+                            return False
+                    except Exception as api_error:
+                        check_errors.append(api_error)
+                        try:
+                            details = _fetch_authenticated_session_status_details(account, proxy=proxy)
+                        except Exception as session_error:
+                            check_errors.append(session_error)
+                            raise session_error from api_error
+                        if not details.get("type_observed"):
+                            api_code = str(getattr(api_error, "code", "") or "").strip()
+                            api_reason = str(getattr(api_error, "reason", "") or "").strip()
+                            if api_code and api_reason:
+                                details = dict(details)
+                                details["status_code"] = api_code
+                                details["status_reason"] = api_reason[:240]
+                                details["status_retryable"] = bool(
+                                    getattr(api_error, "retryable", True)
+                                )
+                                details["plan_status_source"] = str(
+                                    getattr(api_error, "source", "") or ""
+                                )[:100]
+                                details["status_http"] = int(
+                                    getattr(api_error, "http_status", 0) or 0
+                                )
+                                details["status_evidence_path"] = str(
+                                    getattr(api_error, "evidence_path", "") or ""
+                                )[:120]
                     if should_report and proxy:
                         proxy_pool.report_success(proxy)
-                    status = details.get("status")
-                    # 把订阅状态同步映射成前端能用的 plan_state / chips
-                    # 来源（避免老 chips 还带 "Plus" 但实际已 free）。
-                    if status == "plus":
+                    existing_overview = extra.get("account_overview")
+                    existing_overview = existing_overview if isinstance(existing_overview, dict) else {}
+                    existing_plan = str(
+                        existing_overview.get("plan_override")
+                        or existing_overview.get("account_type")
+                        or existing_overview.get("plan_name")
+                        or existing_overview.get("plan")
+                        or "unknown"
+                    ).strip().lower()
+                    status = str(details.get("account_type") or details.get("status") or "unknown").strip().lower()
+                    raw_plan = str(
+                        details.get("account_type_raw")
+                        or (status if status != "unknown" else "")
+                    ).strip().lower()[:64]
+                    subscription_status = str(details.get("subscription_status") or "unknown").strip().lower()
+                    plan_type_source = str(
+                        details.get("account_type_source") or details.get("plan_source") or details.get("source") or ""
+                    )[:100]
+                    observed_marker = details.get("type_observed")
+                    type_observed = bool(observed_marker) if isinstance(observed_marker, bool) else bool(
+                        raw_plan
+                        and status not in {"", "unknown"}
+                        and not (status == "free" and details.get("source") == "api/auth/session+jwt")
+                        and plan_type_source not in {
+                            "last_confirmed", "last_confirmed_plan", "last_confirmed_paid_plan",
+                            "session_jwt_free_unconfirmed", "not_detected",
+                        }
+                    )
+                    plan_detection_result = str(
+                        details.get("plan_detection_result")
+                        or ("confirmed" if type_observed else "inconclusive")
+                    ).strip().lower()
+                    plan_authority = str(
+                        details.get("plan_authority")
+                        or ("legacy" if type_observed else "last_known")
+                    ).strip().lower()
+                    account_type_confidence = str(
+                        details.get("account_type_confidence")
+                        or ("medium" if type_observed else "none")
+                    ).strip().lower()
+                    if (
+                        not type_observed
+                        and status == "free"
+                        and existing_plan in {"", "unknown"}
+                        and (
+                            details.get("source") == "api/auth/session+jwt"
+                            or plan_type_source == "session_jwt_free_unconfirmed"
+                        )
+                    ):
+                        status = "unknown"
+                        raw_plan = ""
+                        plan_type_source = "session_jwt_free_unconfirmed"
+                    if status == "unknown" and existing_plan not in {"", "unknown"}:
+                        status = existing_plan
+                        raw_plan = str(
+                            existing_overview.get("account_type_raw")
+                            or existing_overview.get("plan_name")
+                            or existing_plan
+                        ).strip().lower()[:64]
+                        plan_type_source = "last_confirmed_plan"
+                        type_observed = False
+                        plan_detection_result = "inconclusive"
+                        plan_authority = "last_known"
+                        account_type_confidence = "none"
+                    plan_inferred_from_token = False
+                    if not type_observed and a.access_token:
+                        from platforms.chatgpt.oauth import _jwt_claims_no_verify
+
+                        token_claims = _jwt_claims_no_verify(str(a.access_token))
+                        token_auth = token_claims.get("https://api.openai.com/auth")
+                        token_auth = token_auth if isinstance(token_auth, dict) else {}
+                        expected_account_id = str(
+                            extra.get("account_id") or extra.get("accountId")
+                            or getattr(account, "user_id", "") or ""
+                        ).strip()
+                        token_account_id = str(token_auth.get("chatgpt_account_id") or "").strip()
+                        token_plan = _recognized_subscription_plan(token_auth.get("chatgpt_plan_type"))
+                        if token_plan in {
+                            "plus", "pro", "go", "team", "business", "enterprise", "edu", "trial",
+                        } and (
+                            not expected_account_id or token_account_id == expected_account_id
+                        ):
+                            status = token_plan
+                            raw_plan = token_plan
+                            plan_type_source = "matching_access_token_claim"
+                            subscription_status = "unknown"
+                            plan_inferred_from_token = True
+                            type_observed = False
+                            plan_detection_result = "inferred"
+                            plan_authority = "jwt"
+                            account_type_confidence = "low"
+                    paid_labels = {
+                        "plus": "Plus",
+                        "pro": "Pro",
+                        "go": "Go",
+                        "team": "Team",
+                        "business": "Business",
+                        "enterprise": "Enterprise",
+                        "edu": "Edu",
+                    }
+                    status_code = str(details.get("status_code") or "ok").strip().lower()
+                    status_reason = str(details.get("status_reason") or "状态检测成功").strip()[:240]
+                    status_retryable = bool(details.get("status_retryable", False))
+                    if plan_inferred_from_token and status_code == "ok":
+                        status_code = "plan_inferred_from_token"
+                        status_reason = "套餐接口未返回类型，已根据匹配账号的 Token 声明识别套餐"
+                    if not type_observed and status_code == "ok":
+                        status_code = "plan_not_confirmed"
+                        status_reason = "账号身份有效，但本次未从实时套餐接口确认类型，保留上次显示"
+                        status_retryable = True
+                    if subscription_status in {"expired", "canceled", "past_due"}:
+                        if status in {"unknown", "other", "expired"} and existing_plan not in {"", "unknown"}:
+                            status = existing_plan
+                            raw_plan = str(
+                                existing_overview.get("account_type_raw")
+                                or existing_overview.get("plan_name")
+                                or existing_plan
+                            ).strip().lower()[:64]
+                            plan_type_source = "last_confirmed_plan"
+                        plan_state = "expired"
+                        chips = [paid_labels[status]] if status in paid_labels else []
+                        if status_code == "ok":
+                            status_code = "subscription_expired"
+                            status_reason = "付费订阅已过期，账号登录状态仍有效"
+                    elif status in paid_labels:
                         plan_state = "subscribed"
-                        chips = ["Plus"]
-                    elif status == "team":
-                        plan_state = "subscribed"
-                        chips = ["Team"]
+                        chips = [paid_labels[status]]
+                    elif status == "trial":
+                        plan_state = "trial"
+                        chips = ["Trial"]
                     elif status == "free":
                         plan_state = "free"
                         chips = ["Free"]
-                    elif status in ("expired", "invalid", "banned"):
-                        plan_state = "expired"
-                        chips = []
+                    elif status == "other":
+                        plan_state = "subscribed" if subscription_status == "active" else "unknown"
+                        chips = [raw_plan] if raw_plan else []
                     else:
                         plan_state = "unknown"
                         chips = []
+                    source = str(details.get("source") or "")[:100]
+                    status_source = str(details.get("plan_status_source") or source)[:100]
                     overview = {
                         "plan": status,
-                        "plan_name": status,
+                        "plan_name": raw_plan or status,
                         "plan_state": plan_state,
                         "chips": chips,
-                        "check_source": details.get("source"),
+                        "check_source": source,
+                        "status_source": status_source,
+                        "detection_result": str(details.get("detection_result") or "confirmed"),
+                        "type_observed": type_observed,
+                        "plan_detection_result": plan_detection_result,
+                        "plan_authority": plan_authority,
+                        "account_type_confidence": account_type_confidence,
+                        "account_status": str(details.get("account_status") or "active"),
+                        "credential_status": str(details.get("credential_status") or "valid"),
+                        "subscription_status": subscription_status,
+                        "account_type": status,
+                        "account_type_raw": raw_plan,
+                        "account_type_source": plan_type_source or source,
+                        "status_code": status_code,
+                        "status_reason": status_reason,
+                        "status_retryable": status_retryable,
+                        "status_http": int(details.get("status_http") or 0),
+                        "status_evidence_path": str(details.get("status_evidence_path") or "")[:120],
+                        "validity_code": status_code if status_code != "ok" else "",
+                        "validity_reason": status_reason if status_code != "ok" else "",
                     }
                     if isinstance(details.get("usage"), dict):
                         overview["chatgpt_usage"] = details["usage"]
+                    if isinstance(details.get("plans"), list):
+                        overview["plans"] = details["plans"]
+                    if details.get("plan_conflict"):
+                        overview["plan_conflict"] = True
+                    if details.get("session_valid") is True:
+                        overview["session_valid"] = True
+                    if details.get("plan_source"):
+                        overview["plan_source"] = details["plan_source"]
+                    if type_observed and source.startswith("backend-api/") and status not in {"", "unknown", "other"} \
+                            and plan_type_source not in {"last_confirmed_plan", "last_confirmed_paid_plan"}:
+                        overview["plan_override"] = ""
+                        overview["plan_override_source"] = ""
                     self._last_check_overview = overview
-                    return status not in ("expired", "invalid", "banned", None)
-                except Exception:
+                    return True
+                except Exception as exc:
+                    last_error = exc
+                    if exc not in check_errors:
+                        check_errors.append(exc)
                     if should_report and proxy:
                         proxy_pool.report_fail(proxy)
                     continue
-        except Exception:
-            return False
-        return False
+        except Exception as exc:
+            last_error = exc
+            if exc not in check_errors:
+                check_errors.append(exc)
+        try:
+            from platforms.chatgpt.oauth import _jwt_claims_no_verify
+
+            fallback_extra = dict(account.extra or {})
+            access_token = str(fallback_extra.get("access_token") or account.token or "")
+            claims = _jwt_claims_no_verify(access_token)
+            expires_at = int(claims.get("exp") or 0)
+            if expires_at and expires_at <= int(time.time()):
+                existing_overview = fallback_extra.get("account_overview")
+                existing_overview = existing_overview if isinstance(existing_overview, dict) else {}
+                existing_plan = str(
+                    existing_overview.get("plan_override")
+                    or existing_overview.get("plan_name")
+                    or existing_overview.get("plan")
+                    or "unknown"
+                ).strip().lower()
+                self._last_check_overview = {
+                    "plan": existing_plan,
+                    "plan_name": existing_plan,
+                    "plan_state": str(existing_overview.get("plan_state") or "unknown"),
+                    "chips": list(existing_overview.get("chips") or []),
+                    "check_source": "credential/access-token-jwt",
+                    "status_source": "credential/access-token-jwt",
+                    "detection_result": "confirmed",
+                    "account_status": "unknown",
+                    "credential_status": "expired",
+                    "subscription_status": str(
+                        existing_overview.get("subscription_status") or "unknown"
+                    ),
+                    "account_type": existing_plan,
+                    "account_type_raw": str(
+                        existing_overview.get("account_type_raw") or existing_plan
+                    ),
+                    "account_type_source": str(
+                        existing_overview.get("account_type_source") or "last_confirmed"
+                    ),
+                    "status_code": "access_token_expired",
+                    "status_reason": "Access Token 已过期，需重新登录授权",
+                    "status_retryable": False,
+                    "validity_code": "access_token_expired",
+                    "validity_reason": "Access Token 已过期，需重新登录授权",
+                }
+                return False
+        except (TypeError, ValueError):
+            pass
+        if inconclusive_error_type is not None:
+            raise _classify_inconclusive_check(
+                check_errors or ([last_error] if last_error else []),
+                inconclusive_error_type,
+            ) from last_error
+        raise RuntimeError("ChatGPT 账号状态检测失败，未更新有效性") from last_error
 
     def get_last_check_overview(self) -> dict:
         return dict(getattr(self, "_last_check_overview", {}) or {})
 
+    def get_last_check_credential_updates(self) -> dict:
+        return dict(getattr(self, "_last_check_credential_updates", {}) or {})
+
     def _prepare_registration_password(self, password: str | None) -> str | None:
-        if password:
-            return password
-        return _generate_chatgpt_registration_password()
+        value = str(password or "").strip()
+        return value or None
 
     def _map_chatgpt_result(
         self,
@@ -263,9 +822,40 @@ class ChatGPTPlatform(BasePlatform):
     ) -> RegistrationResult:
         if require_oauth:
             _assert_complete_oauth_callback(result)
+        reported_password_set = bool(result.get("password_set"))
+        candidate_password = str(result.get("password") or "").strip()
+        password_status = str(
+            result.get("password_status")
+            or ("configured" if reported_password_set and candidate_password else "not_configured")
+        )
+        password_source = str(
+            result.get("password_source")
+            or ("signup_required" if reported_password_set and candidate_password else "none")
+        )
+        if password_status not in {"configured", "not_configured", "failed"}:
+            password_status = "failed" if reported_password_set else "not_configured"
+        password_set = bool(
+            reported_password_set
+            and password_status == "configured"
+            and candidate_password
+        )
+        configured_password = candidate_password if password_set else ""
+        if password_status == "configured" and not password_set:
+            password_status = "failed"
+        if password_source not in {"signup_required", "settings", "none"}:
+            password_source = "none"
+        if password_status == "not_configured":
+            password_source = "none"
+        password_error = str(result.get("password_error") or "").strip()
+        password_overview = {
+            "password_status": password_status,
+            "password_source": password_source,
+        }
+        if password_error:
+            password_overview["password_error"] = password_error
         return RegistrationResult(
             email=result.get("email", ""),
-            password=password or result.get("password", ""),
+            password=configured_password if password_set else "",
             user_id=user_id or result.get("account_id", ""),
             token=result.get("access_token", ""),
             status=AccountStatus.REGISTERED,
@@ -279,6 +869,7 @@ class ChatGPTPlatform(BasePlatform):
                 "cookies": result.get("cookies", ""),
                 "profile": result.get("profile", {}),
                 "expires_at": result.get("expires_at", ""),
+                "account_overview": password_overview,
                 # 短链物理复用：浏览器内 PayPal checkout 结果透传给上层任务判定。
                 "_shortlink_checkout": result.get("_shortlink_checkout", None),
                 "workspace_join": result.get("workspace_join", None),
@@ -302,6 +893,10 @@ class ChatGPTPlatform(BasePlatform):
     def _build_post_register_in_browser_callback(self, ctx):
         extra = dict(ctx.extra or {})
         downstream = extra.get("_post_register_in_browser")
+
+        workspace_options = dict(extra.get("chatgpt_workspace_join") or {})
+        if not extra.get("auto_chatgpt_workspace_join") and not workspace_options.get("enabled"):
+            return downstream
 
         from platforms.chatgpt.workspace_join import (
             run_workspace_join_flow,
@@ -349,6 +944,18 @@ class ChatGPTPlatform(BasePlatform):
         def _build_browser_worker(ctx, artifacts):
             from platforms.chatgpt.browser_register import ChatGPTBrowserRegister
 
+            extra = dict(ctx.extra or {})
+            set_password_after_registration = _bool_param(
+                extra,
+                "set_password_after_registration",
+                False,
+            ) or _bool_param(extra, "set_password_after_register", False)
+            auto_continue_post_signup = _bool_param(
+                extra,
+                "auto_continue_post_signup",
+                True,
+            )
+
             return ChatGPTBrowserRegister(
                 headless=(ctx.executor_type == "headless"),
                 proxy=ctx.proxy,
@@ -357,6 +964,10 @@ class ChatGPTPlatform(BasePlatform):
                 log_fn=ctx.log,
                 backend_config=(ctx.extra or {}).get("_reuse_backend_config"),
                 post_register_in_browser=self._build_post_register_in_browser_callback(ctx),
+                set_password_after_registration=set_password_after_registration,
+                password_generator=_generate_chatgpt_registration_password,
+                cancel_check=ctx.platform.is_cancel_requested,
+                auto_continue_post_signup=auto_continue_post_signup,
             )
 
         return BrowserRegistrationAdapter(
@@ -371,7 +982,8 @@ class ChatGPTPlatform(BasePlatform):
             ),
             oauth_runner=self._run_protocol_oauth,
             capability=RegistrationCapability(oauth_headless_requires_browser_reuse=True),
-            otp_spec=OtpSpec(wait_message="等待验证码...", timeout=600),
+            # 验证码未在短窗口内到达就释放槽位，避免无效邮箱拖住整批注册。
+            otp_spec=OtpSpec(wait_message="等待验证码...", timeout=60),
         )
 
     def build_protocol_oauth_adapter(self):
@@ -394,6 +1006,7 @@ class ChatGPTPlatform(BasePlatform):
                 provider=(self.config.extra or {}).get("mail_provider", ""),
                 proxy_url=ctx.proxy,
                 log_fn=ctx.log,
+                cancel_check=ctx.platform.is_cancel_requested,
             )
 
         def _map_result(ctx, result):
@@ -402,10 +1015,41 @@ class ChatGPTPlatform(BasePlatform):
             refresh_token = result.refresh_token or ""
             session_token = result.session_token or ""
             metadata = getattr(result, "metadata", None) or {}
+            candidate_password = str(result.password or "").strip()
+            reported_password_set = bool(metadata.get("password_set", bool(candidate_password)))
+            password_status = str(
+                metadata.get("password_status")
+                or ("configured" if reported_password_set and candidate_password else "not_configured")
+            )
+            password_source = str(
+                metadata.get("password_source")
+                or ("signup_required" if reported_password_set and candidate_password else "none")
+            )
+            if password_status not in {"configured", "not_configured", "failed"}:
+                password_status = "failed" if reported_password_set else "not_configured"
+            password_set = bool(
+                reported_password_set
+                and password_status == "configured"
+                and candidate_password
+            )
+            configured_password = candidate_password if password_set else ""
+            if password_status == "configured" and not password_set:
+                password_status = "failed"
+            if password_source not in {"signup_required", "settings", "none"}:
+                password_source = "none"
+            if password_status == "not_configured":
+                password_source = "none"
+            password_error = str(metadata.get("password_error") or "").strip()
+            password_overview = {
+                "password_status": password_status,
+                "password_source": password_source,
+            }
+            if password_error:
+                password_overview["password_error"] = password_error
 
             return RegistrationResult(
                 email=result.email,
-                password=result.password or (ctx.password or ""),
+                password=configured_password,
                 user_id=result.account_id,
                 token=access_token,
                 status=AccountStatus.REGISTERED,
@@ -419,6 +1063,7 @@ class ChatGPTPlatform(BasePlatform):
                     "profile": metadata.get("profile", {}),
                     "expires_at": metadata.get("expires_at", ""),
                     "session": metadata.get("session", {}),
+                    "account_overview": password_overview,
                 },
             )
 
@@ -436,6 +1081,12 @@ class ChatGPTPlatform(BasePlatform):
             {"id": "switch_account", "label": "切换到 Codex 桌面端", "params": []},
             {"id": "get_account_state", "label": "查询账号状态/订阅", "params": []},
             {"id": "refresh_token", "label": "刷新 Token", "params": []},
+            {"id": "refresh_access_token", "label": "刷新 AT（仅网页登录 Session）", "params": []},
+            {"id": "set_password", "label": "设置账号密码",
+             "params": [
+                 {"key": "password", "label": "密码（留空自动生成）", "type": "password"},
+                 {"key": "proxy", "label": "本次任务代理（留空直连）", "type": "text"},
+             ]},
             {"id": "get_rt", "label": "获取rt",
              "params": [
                  {"key": "browser_mode", "label": "浏览器模式", "type": "select",
@@ -509,6 +1160,10 @@ class ChatGPTPlatform(BasePlatform):
         return get_codex_desktop_state()
 
     def execute_action(self, action_id: str, account: Account, params: dict) -> dict:
+        if action_id == "refresh_access_token":
+            return self._handle_refresh_access_token(account, params)
+        if action_id == "set_password":
+            return self._handle_set_password(account, params)
         if action_id == "payment_link":
             return self._handle_generate_link(account, params)
         if action_id == "get_rt":
@@ -602,6 +1257,142 @@ class ChatGPTPlatform(BasePlatform):
         raise NotImplementedError(f"Unknown action: {action_id}")
 
     # Override specific capability handlers
+    def _access_token_rejected_by_upstream(
+        self,
+        account: Account,
+        access_token: str,
+        proxy: str | None,
+    ) -> bool:
+        from platforms.chatgpt.payment import ConclusiveAccountStatusError, _fetch_usage_data
+
+        class _ProbeAccount:
+            pass
+
+        probe = _ProbeAccount()
+        probe.access_token = access_token
+        probe.token = access_token
+        probe.extra = dict(account.extra or {})
+        probe.user_id = account.user_id or ""
+        try:
+            _fetch_usage_data(
+                probe,
+                proxy=proxy,
+                max_attempts=1,
+                require_identity=True,
+            )
+            return False
+        except ConclusiveAccountStatusError as exc:
+            return exc.credential_state in {"expired", "revoked"}
+        except Exception:
+            # A network or plan-response failure does not prove that the AT is invalid.
+            return False
+
+    def _refresh_access_token_by_email_otp(
+        self,
+        account: Account,
+        params: dict,
+        proxy: str | None,
+    ) -> dict:
+        from platforms._browser_backend import parse_checkout_mode
+        from platforms.chatgpt.browser_register import (
+            ChatGPTBrowserRegister,
+            _build_proxy_config,
+            _restore_existing_account_session,
+        )
+
+        log_fn = getattr(self, "log", print)
+        browser_mode = str(params.get("browser_mode") or "camoufox_headless")
+        if not browser_mode.startswith("camoufox_"):
+            browser_mode = "camoufox_headless"
+        backend_config = parse_checkout_mode(browser_mode)
+        otp_callback, otp_error = self._build_get_rt_mailbox_otp_callback(
+            account,
+            log_fn,
+            proxy,
+            purpose="刷新 AT",
+        )
+        if not otp_callback:
+            raise RuntimeError(otp_error or "原邮箱 OTP 读取不可用")
+
+        reg = ChatGPTBrowserRegister(
+            headless=backend_config.is_headless,
+            proxy=proxy,
+            log_fn=log_fn,
+            backend_config=backend_config,
+        )
+        launch_opts = {"headless": reg.headless}
+        cam_proxy = _build_proxy_config(reg.proxy)
+        if cam_proxy:
+            launch_opts["proxy"] = cam_proxy
+        try:
+            with reg._open_browser(launch_opts) as browser:
+                page = browser.new_page()
+                session_info = _restore_existing_account_session(
+                    page,
+                    email=account.email,
+                    cookies="",
+                    otp_callback=otp_callback,
+                    expected_account_id=account.user_id or "",
+                    log=log_fn,
+                    cancel_check=getattr(self, "_cancel_check_fn", None),
+                )
+        finally:
+            cancel_wait = getattr(otp_callback, "cancel_wait", None)
+            if callable(cancel_wait):
+                cancel_wait()
+
+        access_token = str(session_info.get("access_token") or "").strip()
+        if not access_token:
+            raise RuntimeError("邮箱 OTP 登录未返回 Access Token")
+        if self._access_token_rejected_by_upstream(account, access_token, proxy):
+            raise RuntimeError("邮箱 OTP 登录返回的 Access Token 仍被上游拒绝")
+        return {
+            "access_token": access_token,
+            "session_token": str(session_info.get("session_token") or "").strip(),
+            "cookies": str(session_info.get("cookies") or "").strip(),
+            "account_id": str(session_info.get("account_id") or account.user_id or "").strip(),
+            "message": "AT 已通过原邮箱 OTP 重新登录刷新（未获取 RT）",
+        }
+
+    def _handle_refresh_access_token(self, account: Account, params: dict) -> dict:
+        """Refresh only the web access token; never enter OAuth or use a refresh token."""
+        proxy = str(params.get("proxy") or "").strip() or (self.config.proxy if self.config else None)
+        try:
+            current_access_token = str(
+                (account.extra or {}).get("access_token") or account.token or ""
+            ).strip()
+            access_token = ""
+            try:
+                details = _fetch_authenticated_session_status_details(account, proxy=proxy)
+                credential_updates = details.get("_credential_updates")
+                credential_updates = credential_updates if isinstance(credential_updates, dict) else {}
+                access_token = str(credential_updates.get("access_token") or "").strip()
+            except Exception as exc:
+                self.log(f"  现有网页登录 Session 未能直接刷新 AT: {exc}")
+            session_returned_same_token = bool(
+                access_token and current_access_token and access_token == current_access_token
+            )
+            if access_token and not session_returned_same_token \
+                    and not self._access_token_rejected_by_upstream(account, access_token, proxy):
+                return {
+                    "ok": True,
+                    "data": {
+                        "access_token": access_token,
+                        "message": "AT 刷新成功（仅使用网页登录 Session）",
+                    },
+                }
+            if session_returned_same_token:
+                self.log("  Session 返回的 AT 没有更新，切换原邮箱 OTP 重新登录")
+            elif access_token:
+                self.log("  Session 返回的 AT 已被上游拒绝，切换原邮箱 OTP 重新登录")
+            data = self._refresh_access_token_by_email_otp(account, params, proxy)
+            return {
+                "ok": True,
+                "data": data,
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"AT 刷新失败: {exc}"}
+
     def _handle_query_state(self, account: Account, params: dict) -> dict:
         """Handle query_state capability for ChatGPT."""
         proxy = self.config.proxy if self.config else None
@@ -655,7 +1446,131 @@ class ChatGPTPlatform(BasePlatform):
             return {"ok": True, "data": data}
         return {"ok": False, "error": result.error_message}
 
-    def _build_get_rt_mailbox_otp_callback(self, account: Account, log_fn, proxy: str | None):
+    def _handle_set_password(self, account: Account, params: dict) -> dict:
+        from platforms.chatgpt.browser_register import (
+            BrowserTaskCancelled,
+            ChatGPTBrowserRegister,
+            _sanitize_password_error,
+        )
+
+        params = dict(params or {})
+        supplied_password = params.get("password")
+        try:
+            candidate_password = _validate_password_action_candidate(
+                _generate_chatgpt_registration_password()
+                if supplied_password in (None, "")
+                else str(supplied_password)
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+
+        proxy = str(params.get("proxy") or "").strip() or None
+        raw_log_fn = getattr(self, "log", print)
+
+        def log_fn(message):
+            raw_log_fn(
+                _sanitize_password_error(
+                    message,
+                    candidate_password,
+                    sensitive_values=[str(account.email or ""), str(proxy or "")],
+                )
+            )
+
+        log_fn(
+            "设置密码 action 使用显式代理: " + _mask_proxy(proxy)
+            if proxy
+            else "设置密码 action 已显式选择直连"
+        )
+
+        otp_callback, otp_error = self._build_get_rt_mailbox_otp_callback(
+            account,
+            log_fn,
+            proxy,
+            purpose="设置密码",
+            require_account_email=True,
+        )
+        if not otp_callback:
+            error = _sanitize_password_error(otp_error, candidate_password)
+            return {
+                "ok": False,
+                "error": error,
+                "data": {
+                    "password_status": "failed",
+                    "password_source": "settings",
+                    "password_verification": "failed",
+                    "password_error": error,
+                },
+            }
+
+        extra = dict(account.extra or {})
+        cookies = extra.get("cookies") or extra.get("cookie") or ""
+        session_token = str(extra.get("session_token") or extra.get("sessionToken") or "").strip()
+        if not cookies and session_token:
+            cookies = f"__Secure-next-auth.session-token={session_token}"
+        expected_account_id = str(
+            extra.get("account_id")
+            or extra.get("accountId")
+            or account.user_id
+            or ""
+        ).strip()
+
+        worker = ChatGPTBrowserRegister(
+            headless=False,
+            proxy=proxy,
+            otp_callback=otp_callback,
+            log_fn=log_fn,
+            backend_config=BrowserBackendConfig.camoufox(headless=False),
+            cancel_check=getattr(self, "_cancel_check_fn", None),
+        )
+        try:
+            result = worker.set_password_for_existing_account(
+                email=account.email,
+                password=candidate_password,
+                cookies=cookies,
+                expected_account_id=expected_account_id,
+            )
+        except BrowserTaskCancelled:
+            return {"ok": False, "error": "任务已取消"}
+        except Exception as exc:
+            error = _sanitize_password_error(
+                exc,
+                candidate_password,
+                sensitive_values=[str(proxy or ""), str(cookies or "")],
+            )
+            return {"ok": False, "error": error}
+
+        success = bool(
+            result.get("password_set")
+            and result.get("password_status") == "configured"
+            and result.get("password_verification")
+            in {"success_url", "password_login_reconciled"}
+            and result.get("password") == candidate_password
+        )
+        if not success:
+            error = _sanitize_password_error(
+                result.get("password_error") or "ChatGPT 密码设置未完成",
+                candidate_password,
+                sensitive_values=[str(proxy or ""), str(cookies or "")],
+            )
+            failure_data = {
+                "password_status": "failed",
+                "password_source": "settings",
+                "password_verification": "failed",
+                "password_error": error,
+            }
+            return {"ok": False, "error": error, "data": failure_data}
+
+        return {"ok": True, "data": result}
+
+    def _build_get_rt_mailbox_otp_callback(
+        self,
+        account: Account,
+        log_fn,
+        proxy: str | None,
+        *,
+        purpose: str = "获取rt",
+        require_account_email: bool = False,
+    ):
         """Build an OTP callback from the mailbox resource attached to account."""
         from core.base_mailbox import MailboxAccount, create_mailbox
 
@@ -673,7 +1588,11 @@ class ChatGPTPlatform(BasePlatform):
             api_mode = _text((metadata or {}).get("api_mode")).lower()
             if raw in {"cloud_mail", "cfworker"} or api_mode in {"cloud_mail", "cfworker"}:
                 return "cfworker_admin_api"
-            return raw
+            return {
+                "outlook_email": "outlook_email_api",
+                "local_ms": "local_ms_pool",
+                "laoudo": "laoudo_api",
+            }.get(raw, raw)
 
         def _apply_provider_compat_settings(provider_key: str, runtime_extra: dict, metadata: dict) -> None:
             if provider_key == "cfworker_admin_api":
@@ -689,6 +1608,10 @@ class ChatGPTPlatform(BasePlatform):
                 )
                 if token and not runtime_extra.get("cfworker_admin_token"):
                     runtime_extra["cfworker_admin_token"] = token
+            if provider_key == "outlook_email_api":
+                if metadata.get("api_url"):
+                    runtime_extra["outlook_email_api_url"] = metadata.get("api_url")
+                runtime_extra["outlook_email_fixed_email"] = _text(account.email)
 
         extra = _safe_dict(account.extra)
         resources = [dict(item) for item in _safe_list(extra.get("provider_resources")) if isinstance(item, dict)]
@@ -723,7 +1646,6 @@ class ChatGPTPlatform(BasePlatform):
         ]
         last_error = ""
         selected_provider_name = ""
-        selected_mailbox_email = ""
         mailbox = None
         mailbox_account = None
 
@@ -750,10 +1672,19 @@ class ChatGPTPlatform(BasePlatform):
             if not mailbox_email:
                 last_error = "账号邮箱资源缺少 email"
                 continue
+            if require_account_email and mailbox_email.casefold() != _text(account.email).casefold():
+                last_error = "账号绑定邮箱资源与原注册邮箱不一致"
+                continue
 
             accepted_providers = {provider_name, raw_provider_name}
             if provider_name == "cfworker_admin_api":
                 accepted_providers.update({"cloud_mail", "cfworker"})
+            if provider_name == "outlook_email_api":
+                accepted_providers.add("outlook_email")
+            if provider_name == "local_ms_pool":
+                accepted_providers.add("local_ms")
+            if provider_name == "laoudo_api":
+                accepted_providers.add("laoudo")
             accepted_providers = {item for item in accepted_providers if item}
 
             same_provider_account = None
@@ -788,6 +1719,7 @@ class ChatGPTPlatform(BasePlatform):
             provider_account = matched_provider_account or same_provider_account
             runtime_extra = dict(metadata)
             _apply_provider_compat_settings(provider_name, runtime_extra, metadata)
+            runtime_extra["mail_provider_strict"] = True
             runtime_extra["provider_resource"] = mailbox_resource
             if provider_account:
                 runtime_extra["provider_account"] = provider_account
@@ -803,37 +1735,75 @@ class ChatGPTPlatform(BasePlatform):
                 mailbox = create_mailbox(provider_name, extra=runtime_extra, proxy=proxy)
             except Exception as exc:
                 last_error = f"{raw_provider_name or provider_name} -> {provider_name}: {exc}"
-                log_fn(f"  获取rt: 跳过不可用邮箱资源 {last_error}")
+                log_fn(f"  {purpose}: 跳过不可用邮箱资源 {last_error}")
                 mailbox = None
                 mailbox_account = None
                 continue
             selected_provider_name = provider_name
-            selected_mailbox_email = mailbox_email
             if raw_provider_name and raw_provider_name != provider_name:
-                log_fn(f"  获取rt: 邮箱 provider 兼容映射 {raw_provider_name} -> {provider_name}")
+                log_fn(f"  {purpose}: 邮箱 provider 兼容映射 {raw_provider_name} -> {provider_name}")
             break
 
         if mailbox is None or mailbox_account is None:
             return None, f"无法初始化账号邮箱 provider: {last_error or '没有可用邮箱资源'}"
 
-        before_ids = set()
-        try:
-            before_ids = set(mailbox.get_current_ids(mailbox_account) or set())
-            log_fn(
-                f"  获取rt: 邮箱 OTP 基线已读取 provider={selected_provider_name} "
-                f"email={selected_mailbox_email} before_ids={len(before_ids)}"
-            )
-        except Exception as exc:
-            log_fn(f"  获取rt: 邮箱 OTP 基线读取失败，继续等待新验证码: {exc}")
+        before_ids: set = set()
+        stop_wait = threading.Event()
+
+        def _refresh_baseline(*, strict: bool = False):
+            if stop_wait.is_set():
+                return set(before_ids)
+            self.raise_if_cancelled()
+            getter_name = "get_current_ids_strict" if strict else "get_current_ids"
+            getter = getattr(mailbox, getter_name, None)
+            if not callable(getter):
+                if strict:
+                    raise RuntimeError("刷新原邮箱 OTP 基线失败: mailbox 不支持严格邮件快照")
+                return set(before_ids)
+            try:
+                before_ids.update(set(getter(mailbox_account) or set()))
+            except Exception as exc:
+                if strict:
+                    raise RuntimeError(f"刷新原邮箱 OTP 基线失败: {exc}") from exc
+                log_fn(f"  {purpose}: 邮箱 OTP 基线读取失败，继续使用现有基线")
+            if stop_wait.is_set():
+                return set(before_ids)
+            self.raise_if_cancelled()
+            return set(before_ids)
+
+        _refresh_baseline(strict=False)
+        log_fn(
+            f"  {purpose}: 原邮箱 OTP 基线已读取 provider={selected_provider_name} "
+            f"before_ids={len(before_ids)}"
+        )
 
         def _otp_callback():
-            log_fn(f"  获取rt: 等待真实邮箱 OTP provider={selected_provider_name} email={selected_mailbox_email}")
-            return mailbox.wait_for_code(
-                mailbox_account,
-                keyword="",
-                timeout=600,
-                before_ids=before_ids or None,
-            )
+            log_fn(f"  {purpose}: 等待原邮箱 OTP provider={selected_provider_name}")
+            deadline = time.monotonic() + 600
+            while time.monotonic() < deadline:
+                if stop_wait.is_set():
+                    return ""
+                self.raise_if_cancelled()
+                try:
+                    code = mailbox.wait_for_code(
+                        mailbox_account,
+                        keyword="",
+                        timeout=min(5, max(1, int(deadline - time.monotonic()))),
+                        before_ids=set(before_ids),
+                    )
+                except TimeoutError:
+                    code = ""
+                if stop_wait.is_set():
+                    return ""
+                self.raise_if_cancelled()
+                if code:
+                    log_fn(f"  {purpose}: 原邮箱 OTP 已获取")
+                    _refresh_baseline(strict=False)
+                    return code
+            return ""
+
+        _otp_callback.refresh_baseline = _refresh_baseline
+        _otp_callback.cancel_wait = stop_wait.set
 
         return _otp_callback, ""
 

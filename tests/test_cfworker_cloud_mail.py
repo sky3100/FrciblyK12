@@ -166,3 +166,17 @@ def test_cfworker_cloud_mail_email_list_falls_back_to_fuzzy_match(monkeypatch):
         "user@edu.hsxhome.com",
         "%user@edu.hsxhome.com%",
     ]
+
+
+def test_cfworker_strict_snapshot_propagates_provider_failure(monkeypatch):
+    mailbox = object.__new__(CFWorkerMailbox)
+    account = MailboxAccount(email="user@edu.hsxhome.com")
+    monkeypatch.setattr(
+        mailbox,
+        "_get_mails",
+        lambda _email: (_ for _ in ()).throw(RuntimeError("mailbox unavailable")),
+    )
+
+    assert mailbox.get_current_ids(account) == set()
+    with pytest.raises(RuntimeError, match="mailbox unavailable"):
+        mailbox.get_current_ids_strict(account)

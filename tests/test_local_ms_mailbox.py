@@ -1,3 +1,5 @@
+import pytest
+
 from core.base_mailbox import MailboxAccount
 from core.local_ms_mailbox import LocalMicrosoftMailboxPool, parse_local_ms_pool_rows
 
@@ -79,3 +81,17 @@ def test_graph_access_token_tries_fallback_endpoint(monkeypatch):
     assert len(calls) == 2
     assert calls[0][0] == "https://login.microsoftonline.com/common/oauth2/v2.0/token"
     assert calls[1][0] == "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+
+
+def test_local_ms_strict_snapshot_propagates_provider_failure(monkeypatch):
+    pool = LocalMicrosoftMailboxPool()
+    account = MailboxAccount(email="user@example.com")
+    monkeypatch.setattr(
+        pool,
+        "_messages",
+        lambda _account: (_ for _ in ()).throw(RuntimeError("mailbox unavailable")),
+    )
+
+    assert pool.get_current_ids(account) == set()
+    with pytest.raises(RuntimeError, match="mailbox unavailable"):
+        pool.get_current_ids_strict(account)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from platforms.chatgpt.constants import OPENAI_PAGE_TYPES
 from platforms.chatgpt.register import RegistrationEngine, SignupFormResult
 
@@ -16,7 +18,7 @@ class _FakeSession:
     def __init__(self):
         self.posts = []
 
-    def post(self, url, headers=None, data=None):
+    def post(self, url, headers=None, data=None, timeout=None):
         self.posts.append((url, headers or {}, data))
         return _JsonResponse()
 
@@ -103,6 +105,21 @@ def test_protocol_email_otp_signup_sends_otp_without_password_step():
     assert result.success is False
     assert result.error_message == "获取验证码失败"
     assert calls == {"password": 0, "send": 1}
+
+
+def test_protocol_password_is_marked_only_after_successful_password_submission():
+    engine = _bare_engine()
+    engine.password_was_set = False
+    engine.http_client = SimpleNamespace(default_headers={"User-Agent": "Chrome/136.0"})
+    candidates = iter(["GeneratedOne1!", "GeneratedTwo2!", "GeneratedThree3!"])
+    engine._generate_password = lambda: next(candidates)
+    engine._load_create_account_password_page = lambda: True
+
+    ok, password = engine._register_password()
+
+    assert ok is True
+    assert password == "GeneratedOne1!"
+    assert engine.password_was_set is True
 
 
 def test_send_verification_code_uses_email_verification_referer():
