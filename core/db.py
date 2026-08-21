@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import UniqueConstraint, inspect
+from sqlalchemy import UniqueConstraint, event, inspect
 from sqlmodel import Field, SQLModel, Session, create_engine, select
 
 
@@ -19,7 +19,41 @@ def _default_database_url() -> str:
 
 
 DATABASE_URL = os.getenv("ACCOUNT_MANAGER_DATABASE_URL", _default_database_url())
-engine = create_engine(DATABASE_URL)
+
+
+def create_database_engine(database_url: str):
+    is_sqlite = database_url.startswith("sqlite:")
+    engine_kwargs = {"connect_args": {"timeout": 30, "check_same_thread": False}} if is_sqlite else {}
+    database_engine = create_engine(database_url, **engine_kwargs)
+    if not is_sqlite:
+        return database_engine
+
+    @event.listens_for(database_engine, "connect")
+    def _configure_sqlite_connection(dbapi_connection, _connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA busy_timeout=30000")
+        finally:
+            cursor.close()
+
+    return database_engine
+
+
+engine = create_database_engine(DATABASE_URL)
+
+
+def _configure_sqlite_journal_mode() -> str:
+    if engine.dialect.name != "sqlite":
+        return "not_sqlite"
+    try:
+        with engine.connect() as connection:
+            mode = str(connection.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() or "").lower()
+        if mode != "wal":
+            print(f"[DB] SQLite WAL 不可用，继续使用 {mode or 'default'} journal mode")
+        return mode
+    except Exception as exc:
+        print(f"[DB] SQLite WAL 配置失败，继续使用当前 journal mode: {type(exc).__name__}")
+        return "unavailable"
 
 
 class AccountModel(SQLModel, table=True):
@@ -332,7 +366,32 @@ def save_account(account) -> 'AccountModel':
             .where(AccountModel.email == account.email)
         ).first()
         if existing:
-            existing.password = account.password
+            preserve_chatgpt_password = False
+            if str(account.platform or "").lower() == "chatgpt" and existing.password:
+                overview_model = session.get(AccountOverviewModel, existing.id)
+                existing_overview = overview_model.get_summary() if overview_model else {}
+                incoming_extra = dict(getattr(account, "extra", {}) or {})
+                incoming_overview = dict(incoming_extra.get("account_overview") or {})
+                existing_status = str(existing_overview.get("password_status") or "").strip().lower()
+                incoming_status = str(incoming_overview.get("password_status") or "").strip().lower()
+                incoming_password = str(getattr(account, "password", "") or "")
+                incoming_is_configured = incoming_status == "configured" and bool(incoming_password)
+                preserve_chatgpt_password = not incoming_is_configured
+
+                if preserve_chatgpt_password:
+                    incoming_overview["password_status"] = existing_status or "unknown"
+                    incoming_overview["password_source"] = str(
+                        existing_overview.get("password_source") or "none"
+                    ).strip().lower()
+                    if existing_status == "configured":
+                        password_error = incoming_overview.pop("password_error", None)
+                        if password_error:
+                            incoming_overview["password_last_error"] = password_error
+                    incoming_extra["account_overview"] = incoming_overview
+                    account.extra = incoming_extra
+
+            if not preserve_chatgpt_password:
+                existing.password = account.password
             existing.user_id = account.user_id or ""
             existing.updated_at = _utcnow()
             session.add(existing)
@@ -449,6 +508,7 @@ def _migrate_legacy_accounts_schema() -> None:
 
 
 def init_db():
+    _configure_sqlite_journal_mode()
     SQLModel.metadata.create_all(engine)
     from core.account_graph import sync_all_account_graphs
     from infrastructure.provider_definitions_repository import ProviderDefinitionsRepository

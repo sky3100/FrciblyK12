@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 from typing import Any, Callable
 
 from sqlmodel import Session
@@ -41,10 +42,13 @@ PERSISTED_ACTION_DATA_KEYS = {
     "orgId",
     "auth_token",
     "authToken",
+    "cookies",
+    "cookie",
 }
 
 STATEFUL_ACTION_IDS = {"get_account_state", "switch_account", "query_state", "switch_desktop"}
 OAUTH_RESULT_ACTION_IDS = {"get_rt"}
+PASSWORD_ACTION_IDS = {"set_password"}
 CASHIER_URL_ACTION_IDS = {
     "payment_link",
     "payment_link_browser",
@@ -55,6 +59,54 @@ CASHIER_URL_ACTION_IDS = {
     "generate_link",
     "generate_link_browser",
 }
+
+PASSWORD_ACTION_PUBLIC_DATA_KEYS = {
+    "password_status",
+    "password_source",
+    "password_verification",
+    "password_error",
+    "message",
+}
+
+
+def _sanitize_password_action_error(error: Any, params: dict[str, Any] | None = None) -> str:
+    text = str(error or "").strip()
+    params = dict(params or {})
+    for value in sorted(
+        {
+            str(params.get("password") or ""),
+            str(params.get("proxy") or ""),
+        }
+        - {""},
+        key=len,
+        reverse=True,
+    ):
+        text = text.replace(value, "[redacted-secret]")
+    text = re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted-query]", text, flags=re.I)
+    text = re.sub(
+        r"(?i)(?:__Host-|__Secure-)?[A-Za-z0-9_.-]*(?:session|token|cookie)[A-Za-z0-9_.-]*=[^;\s]+",
+        "[redacted-cookie]",
+        text,
+    )
+    return re.sub(r"(?<!\d)\d{6}(?!\d)", "[redacted-otp]", text)
+
+
+def _password_action_public_data(
+    data: Any,
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    public: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in PASSWORD_ACTION_PUBLIC_DATA_KEYS or value in (None, ""):
+            continue
+        public[key] = (
+            _sanitize_password_action_error(value, params)
+            if key in {"password_error", "message"}
+            else value
+        )
+    return public
 
 
 def _utcnow_iso() -> str:
@@ -343,20 +395,76 @@ class PlatformRuntime:
             except NotImplementedError as exc:
                 return ActionExecutionResult(ok=False, data={"error_type": "not_supported"}, error=str(exc))
             except Exception as exc:
-                return ActionExecutionResult(ok=False, error=str(exc))
+                error = str(exc)
+                if command.action_id in PASSWORD_ACTION_IDS:
+                    error = _sanitize_password_action_error(error, command.params)
+                return ActionExecutionResult(ok=False, error=error)
 
+            password_action_confirmed = False
             if isinstance(result.get("data"), dict):
                 data = result["data"]
                 needs_save = False
                 action_ok = bool(result.get("ok"))
+                is_password_action = command.action_id in PASSWORD_ACTION_IDS
+                password_confirmed = bool(
+                    is_password_action
+                    and action_ok
+                    and str(data.get("password") or "")
+                    and data.get("password_status") == "configured"
+                    and data.get("password_source") == "settings"
+                    and data.get("password_verification")
+                    in {"success_url", "password_login_reconciled"}
+                )
+                password_action_confirmed = password_confirmed
+                cancel_after_action = bool(callable(cancel_check) and cancel_check())
+                if is_password_action and cancel_after_action and not password_confirmed:
+                    return ActionExecutionResult(ok=False, error="任务已取消")
+                if password_confirmed and cancel_after_action:
+                    warning = "密码已设置，迟到取消请求未回滚已生效密码"
+                    message = str(data.get("message") or "").strip()
+                    if warning not in message:
+                        data["message"] = "；".join(
+                            item for item in (message, warning) if item
+                        )
                 credential_updates = {}
-                if action_ok:
+                if action_ok and (not is_password_action or password_confirmed):
                     credential_updates = {
                         key: value
                         for key, value in data.items()
                         if key in PERSISTED_ACTION_DATA_KEYS and value not in (None, "")
                     }
                 summary_updates: dict[str, Any] = {}
+                if password_confirmed:
+                    model.password = str(data["password"])
+                    summary_updates.update(
+                        {
+                            "password_status": "configured",
+                            "password_source": "settings",
+                            "password_verification": data.get("password_verification"),
+                            "password_error": "",
+                        }
+                    )
+                    needs_save = True
+                elif is_password_action:
+                    existing_overview = dict((account.extra or {}).get("account_overview") or {})
+                    existing_configured = bool(
+                        str(model.password or "")
+                        and existing_overview.get("password_status") == "configured"
+                    )
+                    if not existing_configured:
+                        failure_error = _sanitize_password_action_error(
+                            data.get("password_error") or result.get("error") or "密码设置失败",
+                            command.params,
+                        )
+                        summary_updates.update(
+                            {
+                                "password_status": "failed",
+                                "password_source": "settings",
+                                "password_verification": "failed",
+                                "password_error": failure_error,
+                            }
+                        )
+                        needs_save = True
                 if action_ok and command.action_id in STATEFUL_ACTION_IDS:
                     overview = _build_account_overview(command.platform, data)
                     if overview:
@@ -374,6 +482,16 @@ class PlatformRuntime:
                 if credential_updates:
                     needs_save = True
                 if needs_save:
+                    cancel_before_commit = bool(callable(cancel_check) and cancel_check())
+                    if cancel_before_commit and not password_confirmed:
+                        return ActionExecutionResult(ok=False, error="任务已取消")
+                    if password_confirmed and cancel_before_commit:
+                        warning = "密码已设置，迟到取消请求未回滚已生效密码"
+                        message = str(data.get("message") or "").strip()
+                        if warning not in message:
+                            data["message"] = "；".join(
+                                item for item in (message, warning) if item
+                            )
                     model.updated_at = datetime.now(timezone.utc)
                     patch_account_graph(
                         session,
@@ -384,8 +502,17 @@ class PlatformRuntime:
                     )
                     session.add(model)
                     session.commit()
+            result_data = result.get("data")
+            result_error = str(result.get("error", ""))
+            result_ok = bool(result.get("ok"))
+            if command.action_id in PASSWORD_ACTION_IDS:
+                result_data = _password_action_public_data(result_data, command.params)
+                result_error = _sanitize_password_action_error(result_error, command.params)
+                result_ok = bool(result_ok and password_action_confirmed)
+                if not result_ok and not result_error:
+                    result_error = "密码设置结果未通过完整校验"
             return ActionExecutionResult(
-                ok=bool(result.get("ok")),
-                data=result.get("data"),
-                error=str(result.get("error", "")),
+                ok=result_ok,
+                data=result_data,
+                error=result_error,
             )

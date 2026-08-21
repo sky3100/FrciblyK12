@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 
 from application.account_exports import AccountExportsService
 from application.phone_binding import PhoneBindingService, SmsApiPhoneCallback, parse_phone_bind_lines
+from core.base_platform import Account
+from core.db import save_account
 from domain.accounts import AccountCreateCommand, AccountExportSelection
 from infrastructure.accounts_repository import AccountsRepository
 
@@ -25,6 +27,37 @@ def _create_account(client, **overrides):
         **overrides,
     }
     return client.post("/api/accounts", json=payload)
+
+
+def _password_state_account(
+    *,
+    email: str,
+    password: str,
+    status: str,
+    source: str,
+    platform: str = "chatgpt",
+    password_error: str = "",
+) -> Account:
+    overview = {
+        "password_status": status,
+        "password_source": source,
+    }
+    if password_error:
+        overview["password_error"] = password_error
+    return Account(
+        platform=platform,
+        email=email,
+        password=password,
+        extra={"account_overview": overview},
+    )
+
+
+def _account_by_email(client, email: str) -> dict:
+    response = client.get("/api/accounts", params={"email": email})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["total"] == 1
+    return payload["items"][0]
 
 
 def test_create_account(client):
@@ -84,6 +117,150 @@ def test_update_account(client):
         json={"password": "NewPass456!"},
     )
     assert patch_resp.status_code == 200
+
+
+def test_save_account_password_state_round_trips_new_chatgpt_passwordless_account(client):
+    save_account(_password_state_account(
+        email="passwordless@example.com",
+        password="",
+        status="not_configured",
+        source="none",
+    ))
+
+    detail = _account_by_email(client, "passwordless@example.com")
+
+    assert detail["password"] == ""
+    assert detail["overview"]["password_status"] == "not_configured"
+    assert detail["overview"]["password_source"] == "none"
+
+
+def test_save_account_password_state_preserves_configured_chatgpt_password_for_empty_result(client):
+    save_account(_password_state_account(
+        email="configured@example.com",
+        password="ExistingSecret123!",
+        status="configured",
+        source="settings",
+    ))
+    save_account(_password_state_account(
+        email="configured@example.com",
+        password="",
+        status="not_configured",
+        source="none",
+    ))
+
+    detail = _account_by_email(client, "configured@example.com")
+
+    assert detail["password"] == "ExistingSecret123!"
+    assert detail["overview"]["password_status"] == "configured"
+    assert detail["overview"]["password_source"] == "settings"
+
+
+def test_save_account_password_state_rejects_unverified_chatgpt_password_replacement(client):
+    save_account(_password_state_account(
+        email="unverified@example.com",
+        password="ExistingSecret123!",
+        status="configured",
+        source="signup_required",
+    ))
+    save_account(_password_state_account(
+        email="unverified@example.com",
+        password="UnverifiedSecret456!",
+        status="failed",
+        source="settings",
+        password_error="password settings verification failed",
+    ))
+
+    detail = _account_by_email(client, "unverified@example.com")
+
+    assert detail["password"] == "ExistingSecret123!"
+    assert detail["overview"]["password_status"] == "configured"
+    assert detail["overview"]["password_source"] == "signup_required"
+    assert "password_error" not in detail["overview"]
+    assert detail["overview"]["password_last_error"] == "password settings verification failed"
+
+
+def test_save_account_password_state_protects_chatgpt_password_without_existing_configured_status(client):
+    save_account(_password_state_account(
+        email="legacy@example.com",
+        password="LegacySecret123!",
+        status="unknown",
+        source="none",
+    ))
+    save_account(_password_state_account(
+        email="legacy@example.com",
+        password="",
+        status="not_configured",
+        source="none",
+    ))
+
+    detail = _account_by_email(client, "legacy@example.com")
+
+    assert detail["password"] == "LegacySecret123!"
+    assert detail["overview"]["password_status"] == "unknown"
+    assert detail["overview"]["password_source"] == "none"
+
+
+def test_save_account_password_state_defaults_missing_existing_status_to_unknown(client):
+    save_account(Account(
+        platform="chatgpt",
+        email="legacy-missing-status@example.com",
+        password="LegacySecret123!",
+        extra={},
+    ))
+    save_account(_password_state_account(
+        email="legacy-missing-status@example.com",
+        password="",
+        status="not_configured",
+        source="none",
+    ))
+
+    detail = _account_by_email(client, "legacy-missing-status@example.com")
+
+    assert detail["password"] == "LegacySecret123!"
+    assert detail["overview"]["password_status"] == "unknown"
+    assert detail["overview"]["password_source"] == "none"
+
+
+def test_save_account_password_state_replaces_chatgpt_password_when_configured(client):
+    save_account(_password_state_account(
+        email="replacement@example.com",
+        password="ExistingSecret123!",
+        status="configured",
+        source="signup_required",
+    ))
+    save_account(_password_state_account(
+        email="replacement@example.com",
+        password="ReplacementSecret456!",
+        status="configured",
+        source="settings",
+    ))
+
+    detail = _account_by_email(client, "replacement@example.com")
+
+    assert detail["password"] == "ReplacementSecret456!"
+    assert detail["overview"]["password_status"] == "configured"
+    assert detail["overview"]["password_source"] == "settings"
+
+
+def test_save_account_password_state_keeps_other_platform_update_semantics(client):
+    save_account(_password_state_account(
+        platform="cursor",
+        email="cursor@example.com",
+        password="ExistingSecret123!",
+        status="configured",
+        source="settings",
+    ))
+    save_account(_password_state_account(
+        platform="cursor",
+        email="cursor@example.com",
+        password="",
+        status="not_configured",
+        source="none",
+    ))
+
+    detail = _account_by_email(client, "cursor@example.com")
+
+    assert detail["password"] == ""
 
 
 def test_filter_accounts_by_platform(client):

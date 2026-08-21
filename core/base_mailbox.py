@@ -42,6 +42,12 @@ class BaseMailbox(ABC):
         """返回当前邮件 ID 集合（用于过滤旧邮件）"""
         ...
 
+    def get_current_ids_strict(self, account: MailboxAccount) -> set:
+        """Return a verified snapshot and propagate provider failures."""
+        raise NotImplementedError(
+            f"{self.__class__.__name__} 不支持严格邮件快照"
+        )
+
     def wait_for_link(self, account: MailboxAccount, keyword: str = "",
                       timeout: int = 120, before_ids: set = None) -> str:
         """等待并返回验证链接。默认由具体 provider 自行实现。"""
@@ -95,6 +101,10 @@ class FallbackMailbox(BaseMailbox):
 
     def get_current_ids(self, account: MailboxAccount) -> set:
         return self._resolve_mailbox(account).get_current_ids(account)
+
+    def get_current_ids_strict(self, account: MailboxAccount) -> set:
+        mailbox = self._resolve_mailbox(account)
+        return mailbox.get_current_ids_strict(account)
 
     def wait_for_code(self, account: MailboxAccount, keyword: str = "",
                       timeout: int = 120, before_ids: set = None,
@@ -270,6 +280,15 @@ def _create_local_ms_pool(extra: dict, proxy: str | None) -> 'BaseMailbox':
     )
 
 
+def _create_dispose_inbox_link(extra: dict, proxy: str | None) -> 'BaseMailbox':
+    from core.inbox_link_mailbox import DisposeInboxLinkMailboxPool
+
+    config = dict(extra or {})
+    if proxy and not config.get("proxy"):
+        config["proxy"] = proxy
+    return DisposeInboxLinkMailboxPool.from_config(config)
+
+
 def _create_laoudo(extra: dict, proxy: str | None) -> 'BaseMailbox':
     return LaoudoMailbox(
         auth_token=extra.get("laoudo_auth", ""),
@@ -300,6 +319,7 @@ MAILBOX_FACTORY_REGISTRY = {
     "testmail_api": _create_testmail,
     "outlook_email_api": _create_outlook_email,
     "local_ms_pool": _create_local_ms_pool,
+    "dispose_inbox_link": _create_dispose_inbox_link,
     "laoudo_api": _create_laoudo,
     # backward-compat fallback
     "generic_http": _create_generic_http,
@@ -312,6 +332,7 @@ MAILBOX_FACTORY_REGISTRY = {
     "testmail": _create_testmail,
     "outlook_email": _create_outlook_email,
     "local_ms": _create_local_ms_pool,
+    "dispose_link": _create_dispose_inbox_link,
     "laoudo": _create_laoudo,
 }
 
@@ -341,13 +362,18 @@ def create_mailbox(provider: str, extra: dict = None, proxy: str = None) -> 'Bas
     enabled_items = settings_repo.list_enabled("mailbox")
     enabled_keys = [str(item.provider_key or "").strip() for item in enabled_items if str(item.provider_key or "").strip()]
     ordered_keys: list[str] = [provider_key]
-    for key in explicit_fallbacks:
-        if key not in ordered_keys:
+    strict_provider = bool(base_extra.get("mail_provider_strict"))
+    # A pasted inbox-link pool is a fixed resource set. Falling through to a
+    # different provider after the pool is exhausted would silently register
+    # with the wrong mailbox and break one-row-per-task allocation.
+    if definition.driver_type != "dispose_inbox_link" and not strict_provider:
+        for key in explicit_fallbacks:
+            if key not in ordered_keys:
+                ordered_keys.append(key)
+        for key in enabled_keys:
+            if key == provider_key or key == "laoudo" or key in ordered_keys:
+                continue
             ordered_keys.append(key)
-    for key in enabled_keys:
-        if key == provider_key or key == "laoudo" or key in ordered_keys:
-            continue
-        ordered_keys.append(key)
 
     providers: list[tuple[str, BaseMailbox]] = []
     for key in ordered_keys:
@@ -1369,10 +1395,13 @@ class CFWorkerMailbox(BaseMailbox):
         except Exception:
             return self._get_cloud_mail_mails(email)
 
+    def get_current_ids_strict(self, account: MailboxAccount) -> set:
+        mails = self._get_mails(account.email)
+        return {str(m.get("id", "")) for m in mails}
+
     def get_current_ids(self, account: MailboxAccount) -> set:
         try:
-            mails = self._get_mails(account.email)
-            return {str(m.get("id", "")) for m in mails}
+            return self.get_current_ids_strict(account)
         except Exception:
             return set()
 

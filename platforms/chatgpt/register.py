@@ -458,6 +458,8 @@ class RegistrationEngine:
 
         self.password: Optional[str] = None  # 注册密码
 
+        self.password_was_set: bool = False
+
         self.email_info: Optional[Dict[str, Any]] = None
 
         self.oauth_start: Optional[OAuthStart] = None
@@ -1189,7 +1191,7 @@ class RegistrationEngine:
 
 
 
-                self._log(f"生成密码[{index}/{len(candidates)}]: {password}")
+                self._log(f"已为必填密码页生成候选密码[{index}/{len(candidates)}]")
 
 
 
@@ -1298,6 +1300,8 @@ class RegistrationEngine:
                     except Exception:
 
                         pass
+
+                    self.password_was_set = True
 
                     return True, password
 
@@ -2721,6 +2725,8 @@ class RegistrationEngine:
 
         result = RegistrationResult(success=False, logs=self.logs)
 
+        self.password_was_set = False
+
 
 
         try:
@@ -3351,7 +3357,7 @@ class RegistrationEngine:
 
 
 
-            result.password = self.password or ""
+            result.password = (self.password or "") if self.password_was_set else ""
 
             result.source = "login" if self._is_existing_account else "register"
 
@@ -3401,6 +3407,12 @@ class RegistrationEngine:
 
                 "is_existing_account": self._is_existing_account,
 
+                "password_set": self.password_was_set,
+
+                "password_status": "configured" if self.password_was_set else "not_configured",
+
+                "password_source": "signup_required" if self.password_was_set else "none",
+
             }
 
 
@@ -3446,4 +3458,3 @@ class RegistrationEngine:
 
 
         return True  # 由 account_manager 统一处理存库
-

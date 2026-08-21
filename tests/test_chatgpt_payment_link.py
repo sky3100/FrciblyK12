@@ -1329,6 +1329,11 @@ def test_complete_ctf_sandbox_flow_fills_code_and_waits_for_chatgpt(monkeypatch)
         },
     )
     monkeypatch.setattr(payment_module, "_fetch_ctf_relay_code", lambda **kwargs: "214849")
+    monkeypatch.setattr(
+        payment_module,
+        "_fill_paypal_unified_guest_form",
+        lambda *args, **kwargs: False,
+    )
 
     result = payment_module._complete_ctf_sandbox_flow(FakePage(), timeout_ms=30000, log=logs.append)
 
@@ -2097,11 +2102,22 @@ def test_complete_ctf_sandbox_flow_does_not_wait_for_create_account_page_load(mo
     )
     monkeypatch.setattr(payment_module.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(payment_module, "_wait_page_loaded", lambda page, **kwargs: labels.append(kwargs["label"]))
+    monkeypatch.setattr(
+        payment_module,
+        "_open_ctf_create_account_and_continue",
+        lambda *args, **kwargs: state.update(stage="payment", email_filled="create"),
+    )
+    monkeypatch.setattr(
+        payment_module,
+        "_wait_for_ctf_after_continue_ready",
+        lambda *args, **kwargs: state.update(after_continue=state["stage"]),
+    )
     monkeypatch.setattr(payment_module, "_click_ctf_create_account", lambda page: state.update(stage="create"))
     monkeypatch.setattr(payment_module, "_ctf_signup_form_ready", lambda page: state["stage"] == "create", raising=False)
     monkeypatch.setattr(payment_module, "_ctf_after_continue_ready", lambda page: state["stage"] == "payment", raising=False)
     monkeypatch.setattr(payment_module, "_fill_ctf_signup_email", lambda page, identity: state.update(email_filled=state["stage"]))
     monkeypatch.setattr(payment_module, "_click_ctf_continue_to_payment", lambda page: state.update(stage="payment"))
+    monkeypatch.setattr(payment_module, "_has_security_challenge", lambda page: False)
     monkeypatch.setattr(payment_module, "_wait_for_manual_security_challenge", lambda page, **kwargs: False)
     monkeypatch.setattr(payment_module, "_fill_ctf_payment_form", lambda page, identity, **kwargs: state.update(payment_filled=True))
     monkeypatch.setattr(payment_module, "_click_ctf_submit_until_code_popup", lambda page, **kwargs: state.update(submitted=True))
@@ -2134,6 +2150,7 @@ def test_complete_ctf_sandbox_flow_skips_stale_create_retry_when_email_form_is_v
     monkeypatch.setattr(payment_module, "_wait_page_loaded", lambda page, **kwargs: None)
     monkeypatch.setattr(payment_module, "_ctf_signup_form_ready", lambda page: True, raising=False)
     monkeypatch.setattr(payment_module, "_ctf_after_continue_ready", lambda page: state.get("continued") is True, raising=False)
+    monkeypatch.setattr(payment_module, "_wait_for_ctf_after_continue_ready", lambda *args, **kwargs: None)
 
     def stale_create(page):
         state["create_calls"] += 1
@@ -3491,6 +3508,41 @@ location: {
     ) is False
 
 
+def test_patch_playwright_firefox_ignores_orphan_websocket_open_event(tmp_path):
+    bundle = tmp_path / "coreBundle.js"
+    bundle.write_text(
+        """
+      _onWebSocketOpened(event) {
+        const request2 = this._webSocketRequests.get(event.requestId);
+        assert(request2);
+        const response2 = this._webSocketResponses.get(event.requestId);
+        assert(response2);
+        this._webSocketRequests.delete(event.requestId);
+        this._webSocketResponses.delete(event.requestId);
+      }
+""",
+        encoding="utf-8",
+    )
+
+    changed = payment_module._patch_playwright_firefox_pageerror_location_bug(
+        bundle_path=bundle,
+        log_fn=lambda message: None,
+    )
+
+    patched = bundle.read_text(encoding="utf-8")
+    assert changed is True
+    assert "assert(request2)" not in patched
+    assert "assert(response2)" not in patched
+    assert "if (!request2 || !response2)" in patched
+    assert "this._webSocketRequests.delete(event.requestId)" in patched
+    assert "this._webSocketResponses.delete(event.requestId)" in patched
+    assert "this._page.frameManager.onWebSocketRequest(webSocketId(event.frameId, event.wsid))" in patched
+    assert payment_module._patch_playwright_firefox_pageerror_location_bug(
+        bundle_path=bundle,
+        log_fn=lambda message: None,
+    ) is False
+
+
 def test_probe_camoufox_proxy_exit_logs_browser_ip():
     logs = []
 
@@ -3858,6 +3910,7 @@ def test_chatgpt_payment_link_can_skip_auto_checkout(monkeypatch):
 
 def test_complete_paypal_checkout_uses_camoufox_and_submits(monkeypatch):
     state = {}
+    logs = []
 
     class FakeLocator:
         def __init__(self, page, selector):
@@ -3983,7 +4036,7 @@ def test_complete_paypal_checkout_uses_camoufox_and_submits(monkeypatch):
         headless=False,
         timeout=90,
         hold_seconds=0,
-        log_fn=lambda message: None,
+        log_fn=logs.append,
     )
 
     page = state["page"]
@@ -4014,8 +4067,7 @@ def test_complete_paypal_checkout_uses_camoufox_and_submits(monkeypatch):
     assert any(event[0] == "locator" for event in page.events[:paypal_event_index])
     assert not any(event[0] in {"load_state", "wait_for_function", "wait_for_locator"} for event in page.events[:paypal_event_index])
     assert page.context.cookies[0]["name"] == "__Secure-next-auth.session-token"
-    assert any(event[0] == "fill" and event[2] == "Gul Bai" for event in page.events)
-    assert any(event[0] == "fill" and event[2] == "2798 Clover Drive" for event in page.events)
+    assert any("账单自动填写已停用" in message for message in logs)
     assert any(event[0] in {"click", "check"} and "paypal" in event[1].lower() for event in page.events)
     terms_index = next(
         index

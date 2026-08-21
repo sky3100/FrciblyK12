@@ -73,6 +73,7 @@ def test_get_rt_mailbox_otp_callback_uses_attached_mailbox_resource(monkeypatch)
     assert captured["proxy"] == "http://proxy.example"
     assert captured["extra"]["provider_resource"] == mailbox_resource
     assert captured["extra"]["provider_account"] == provider_account
+    assert captured["extra"]["mail_provider_strict"] is True
     assert callback() == "654321"
 
     wait_account = captured["wait_account"]
@@ -81,7 +82,7 @@ def test_get_rt_mailbox_otp_callback_uses_attached_mailbox_resource(monkeypatch)
     assert wait_account.extra["mailbox_provider_key"] == "local_ms_pool"
     assert wait_account.extra["provider_account"]["credentials"]["refresh_token"] == "mail-refresh-token"
     assert captured["wait_before_ids"] == {"old-message"}
-    assert captured["wait_timeout"] == 600
+    assert captured["wait_timeout"] == 5
 
 
 def test_get_rt_mailbox_otp_callback_maps_cloud_mail_to_cfworker(monkeypatch):

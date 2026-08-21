@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from core.base_platform import RegisterConfig
 from core.registration import BrowserRegistrationAdapter, BrowserRegistrationFlow, RegistrationContext, RegistrationResult
+from core.registration.helpers import build_phone_callbacks
 import core.registration.flows as flows_module
 
 
@@ -51,3 +52,25 @@ def test_browser_flow_wires_phone_callback_and_runs_cleanup(monkeypatch):
     assert ("build", "chatgpt") in events
     assert ("callback", "18885551234") in events
     assert ("cleanup", "chatgpt") in events
+
+
+def test_email_only_registration_does_not_resolve_global_sms_provider(monkeypatch):
+    class FailSettingsRepository:
+        def get_default_provider_key(self, category):
+            raise AssertionError("email-only registration must not read the global SMS provider")
+
+    monkeypatch.setattr(
+        "infrastructure.provider_settings_repository.ProviderSettingsRepository",
+        FailSettingsRepository,
+    )
+    messages = []
+    ctx = SimpleNamespace(
+        extra={"phone_verification_policy": "forbid"},
+        log=messages.append,
+    )
+
+    callback, cleanup = build_phone_callbacks(ctx, service="chatgpt")
+
+    assert callback is None
+    assert cleanup is None
+    assert any("仅邮箱注册模式" in message for message in messages)

@@ -503,9 +503,16 @@ class LocalMicrosoftMailboxPool(BaseMailbox):
             return self._graph_messages(entry)
         return self._imap_messages(entry)
 
+    def get_current_ids_strict(self, account: MailboxAccount) -> set:
+        return {
+            self._message_id(mail)
+            for mail in self._messages(account)
+            if self._message_id(mail)
+        }
+
     def get_current_ids(self, account: MailboxAccount) -> set:
         try:
-            return {self._message_id(mail) for mail in self._messages(account) if self._message_id(mail)}
+            return self.get_current_ids_strict(account)
         except Exception:
             return set()
 

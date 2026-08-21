@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import time
 
 
 from typing import Any, Callable
@@ -56,7 +58,7 @@ def _result_dict(result: Any) -> dict:
 
 class _MailboxEmailService:
 
-    def __init__(self, *, mailbox, mailbox_account, provider: str):
+    def __init__(self, *, mailbox, mailbox_account, provider: str, cancel_check=None):
 
         self.service_type = type("ST", (), {"value": provider})()
 
@@ -67,6 +69,28 @@ class _MailboxEmailService:
         self._acct = None
 
         self._before_ids = None
+
+        self._cancel_check = cancel_check
+
+
+
+    def _raise_if_cancelled(self):
+
+        if callable(self._cancel_check) and self._cancel_check():
+
+            raise RuntimeError("任务已取消")
+
+
+
+    def _sleep(self, seconds: float):
+
+        deadline = time.monotonic() + max(float(seconds), 0.0)
+
+        while time.monotonic() < deadline:
+
+            self._raise_if_cancelled()
+
+            time.sleep(min(0.2, max(deadline - time.monotonic(), 0.0)))
 
 
 
@@ -120,7 +144,7 @@ class _MailboxEmailService:
 
                 print(f"[Mailbox:{mailbox_type}] OTP 发送 {elapsed:.0f}s 前，等待 {wait_remaining:.0f}s 后开始轮询（让邮件到达）")
 
-                _time.sleep(wait_remaining)
+                self._sleep(wait_remaining)
 
                 effective_timeout = max(30, timeout - int(wait_remaining))
 
@@ -132,27 +156,43 @@ class _MailboxEmailService:
 
 
 
-        try:
+        deadline = time.monotonic() + max(int(effective_timeout or 1), 1)
 
-            code = self._mailbox.wait_for_code(
+        while time.monotonic() < deadline:
 
-                acct, keyword="", timeout=effective_timeout,
+            self._raise_if_cancelled()
 
-                code_pattern=pattern,
+            remaining = max(deadline - time.monotonic(), 0.0)
 
-                before_ids=self._before_ids or None,
+            try:
 
-            )
+                code = self._mailbox.wait_for_code(
 
-            print(f"[Mailbox:{mailbox_type}] 轮询成功，获取到验证码: {code}")
+                    acct, keyword="", timeout=max(1, min(5, math.ceil(remaining))),
 
-            return code
+                    code_pattern=pattern,
 
-        except TimeoutError:
+                    before_ids=self._before_ids or None,
 
-            print(f"[Mailbox:{mailbox_type}] 轮询超时 ({effective_timeout}s)，未收到验证码")
+                )
 
-            raise
+            except TimeoutError:
+
+                code = ""
+
+            self._raise_if_cancelled()
+
+            if code:
+
+                print(f"[Mailbox:{mailbox_type}] 轮询成功，获取到验证码: {code}")
+
+                return code
+
+            self._sleep(0.2)
+
+        print(f"[Mailbox:{mailbox_type}] 轮询超时 ({effective_timeout}s)，未收到验证码")
+
+        raise TimeoutError(f"验证码超时 ({effective_timeout}s)")
 
 
 
@@ -190,6 +230,8 @@ class ChatGPTProtocolMailboxWorker:
 
         log_fn: Callable[[str], None] = print,
 
+        cancel_check=None,
+
     ):
 
         if not mailbox or not mailbox_account:
@@ -204,6 +246,8 @@ class ChatGPTProtocolMailboxWorker:
 
         self.log_fn = log_fn
 
+        self.cancel_check = cancel_check
+
         email_service = _MailboxEmailService(
 
             mailbox=mailbox,
@@ -211,6 +255,8 @@ class ChatGPTProtocolMailboxWorker:
             mailbox_account=mailbox_account,
 
             provider=provider,
+
+            cancel_check=cancel_check,
 
         )
 
@@ -238,6 +284,14 @@ class ChatGPTProtocolMailboxWorker:
 
 
 
+    def _raise_if_cancelled(self) -> None:
+
+        if callable(self.cancel_check) and self.cancel_check():
+
+            raise RuntimeError("任务已取消")
+
+
+
     def _should_fallback_to_browser(self, result) -> bool:
 
         message = _result_text(result, "error_message").lower()
@@ -262,31 +316,61 @@ class ChatGPTProtocolMailboxWorker:
 
         def otp_callback():
 
-            try:
+            deadline = time.monotonic() + 600
 
-                return self.mailbox.wait_for_code(
+            while time.monotonic() < deadline:
 
-                    self.mailbox_account,
+                self._raise_if_cancelled()
 
-                    keyword="",
+                remaining = max(deadline - time.monotonic(), 0.0)
 
-                    timeout=600,
+                timeout_slice = max(1, min(5, math.ceil(remaining)))
 
-                    before_ids=before_ids or None,
+                try:
 
-                )
+                    code = self.mailbox.wait_for_code(
 
-            except TypeError:
+                        self.mailbox_account,
 
-                return self.mailbox.wait_for_code(
+                        keyword="",
 
-                    self.mailbox_account,
+                        timeout=timeout_slice,
 
-                    keyword="",
+                        before_ids=before_ids or None,
 
-                    timeout=600,
+                    )
 
-                )
+                except TypeError:
+
+                    try:
+
+                        code = self.mailbox.wait_for_code(
+
+                            self.mailbox_account,
+
+                            keyword="",
+
+                            timeout=timeout_slice,
+
+                        )
+
+                    except TimeoutError:
+
+                        code = ""
+
+                except TimeoutError:
+
+                    code = ""
+
+                self._raise_if_cancelled()
+
+                if code:
+
+                    return code
+
+                time.sleep(0.2)
+
+            return ""
 
 
 
@@ -297,6 +381,46 @@ class ChatGPTProtocolMailboxWorker:
     def _browser_result_to_protocol_result(self, raw, *, email: str, password: str) -> RegistrationResult:
 
         raw_dict = _result_dict(raw)
+
+        candidate_password = _result_text(raw, "password").strip()
+
+        reported_password_set = bool(raw_dict.get("password_set"))
+
+        password_status = str(
+
+            raw_dict.get("password_status")
+
+            or ("configured" if reported_password_set and candidate_password else "not_configured")
+
+        )
+
+        if password_status not in {"configured", "not_configured", "failed"}:
+
+            password_status = "failed" if reported_password_set else "not_configured"
+
+        password_set = bool(
+
+            reported_password_set
+
+            and password_status == "configured"
+
+            and candidate_password
+
+        )
+
+        if password_status == "configured" and not password_set:
+
+            password_status = "failed"
+
+        password_source = str(raw_dict.get("password_source") or ("signup_required" if password_set else "none"))
+
+        if password_source not in {"signup_required", "settings", "none"}:
+
+            password_source = "none"
+
+        if password_status == "not_configured":
+
+            password_source = "none"
 
         metadata = {
 
@@ -310,6 +434,14 @@ class ChatGPTProtocolMailboxWorker:
 
             "session": raw_dict.get("session", {}),
 
+            "password_set": password_set,
+
+            "password_status": password_status,
+
+            "password_source": password_source,
+
+            "password_error": raw_dict.get("password_error", ""),
+
         }
 
         return RegistrationResult(
@@ -318,7 +450,7 @@ class ChatGPTProtocolMailboxWorker:
 
             email=_result_text(raw, "email") or email,
 
-            password=_result_text(raw, "password") or password,
+            password=candidate_password if password_set else "",
 
             account_id=_result_text(raw, "account_id"),
 
@@ -348,19 +480,25 @@ class ChatGPTProtocolMailboxWorker:
 
         self._log("协议模式验证码未送达，切换到浏览器模式继续注册...")
 
-        worker = ChatGPTBrowserRegister(
+        worker_kwargs = {
 
-            headless=True,
+            "headless": True,
 
-            proxy=self.proxy_url,
+            "proxy": self.proxy_url,
 
-            otp_callback=self._build_browser_otp_callback(),
+            "otp_callback": self._build_browser_otp_callback(),
 
-            phone_callback=None,
+            "phone_callback": None,
 
-            log_fn=self.log_fn,
+            "log_fn": self.log_fn,
 
-        )
+        }
+
+        if self.cancel_check is not None:
+
+            worker_kwargs["cancel_check"] = self.cancel_check
+
+        worker = ChatGPTBrowserRegister(**worker_kwargs)
 
         raw = worker.run(email=email, password=password)
 
@@ -385,4 +523,3 @@ class ChatGPTProtocolMailboxWorker:
             raise RuntimeError(result.error_message if result else "注册失败")
 
         return result
-

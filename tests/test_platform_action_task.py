@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from application import tasks as tasks_module
 from core.base_platform import Account
 from domain.actions import ActionExecutionResult
@@ -41,6 +43,12 @@ class _FakeLogger:
     def finish(self, status, *, error=""):
         self.finished = (status, error)
 
+    def finish_irreversible_success(self, data, *, warning):
+        self.result_data = data
+        self.events.append(("warning", warning, {}))
+        self.finished = (tasks_module.TASK_STATUS_SUCCEEDED, "")
+        return True
+
 
 def test_platform_action_task_passes_task_logger_to_runtime(monkeypatch):
     seen = {}
@@ -74,6 +82,69 @@ def test_platform_action_task_passes_task_logger_to_runtime(monkeypatch):
     assert ("log", "checkout step log", {}) in logger.events
     assert logger.result_data == {"message": "summary"}
     assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+
+
+def test_platform_action_task_ignores_cancel_after_confirmed_password_commit(monkeypatch):
+    logger = _FakeLogger()
+
+    class FakeRuntime:
+        def execute_action(self, command, *, log_fn=None, cancel_check=None):
+            logger.cancel_requested = True
+            return ActionExecutionResult(
+                ok=True,
+                data={
+                    "password_status": "configured",
+                    "password_source": "settings",
+                    "password_verification": "success_url",
+                    "message": "密码已设置，迟到取消请求未回滚已生效密码",
+                },
+            )
+
+    monkeypatch.setattr(tasks_module, "PlatformRuntime", FakeRuntime)
+
+    tasks_module._execute_platform_action_task(
+        {
+            "platform": "chatgpt",
+            "account_id": 123,
+            "action_id": "set_password",
+            "params": {},
+        },
+        logger,
+    )
+
+    assert logger.result_data["password_status"] == "configured"
+    assert logger.finished == (tasks_module.TASK_STATUS_SUCCEEDED, "")
+    assert any(event[0] == "warning" for event in logger.events)
+
+
+def test_task_logger_finishes_irreversible_success_after_cancel_request():
+    task = tasks_module.create_platform_action_task(
+        {
+            "platform": "chatgpt",
+            "account_id": 123,
+            "action_id": "set_password",
+            "params": {},
+        }
+    )
+    logger = tasks_module.TaskLogger(task["id"])
+    logger.mark_running()
+    tasks_module.request_cancel(task["id"])
+
+    changed = logger.finish_irreversible_success(
+        {
+            "password_status": "configured",
+            "password_source": "settings",
+            "password_verification": "success_url",
+        },
+        warning="密码已设置，迟到取消请求未回滚已生效密码",
+    )
+
+    saved = tasks_module.get_task(task["id"])
+    assert changed is True
+    assert saved["status"] == tasks_module.TASK_STATUS_SUCCEEDED
+    assert saved["data"]["password_status"] == "configured"
+    assert saved["progress"] == "1/1"
+    assert saved["error"] == ""
 
 
 def test_chatgpt_register_task_succeeds_after_successful_registration(monkeypatch):
@@ -887,3 +958,264 @@ def test_platform_runtime_persists_get_rt_tokens_and_user_info(monkeypatch):
     assert summary["codex_oauth"]["account_id"] == "acct-123"
     assert summary["codex_oauth"]["profile"]["name"] == "Real User"
     assert summary["codex_oauth"]["id_token_claims"]["sub"] == "auth0|abc"
+
+
+@pytest.mark.parametrize(
+    "proof",
+    ["success_url", "password_login_reconciled"],
+)
+def test_platform_runtime_persists_only_confirmed_settings_password(monkeypatch, proof):
+    patched = {}
+    model = type(
+        "Model",
+        (),
+        {"id": 123, "platform": "chatgpt", "password": "", "updated_at": None},
+    )()
+
+    class FakeSession:
+        def __init__(self, engine):
+            self.committed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, model_cls, account_id):
+            return model
+
+        def add(self, item):
+            pass
+
+        def commit(self):
+            self.committed = True
+
+    class FakePlatform:
+        def __init__(self, config=None):
+            pass
+
+        def execute_action(self, action_id, account, params):
+            return {
+                "ok": True,
+                "data": {
+                    "password": "Configured123!",
+                    "password_status": "configured",
+                    "password_source": "settings",
+                    "password_verification": proof,
+                    "cookies": "__Secure-next-auth.session-token=secret-cookie",
+                    "session_token": "secret-session",
+                    "access_token": "secret-access",
+                    "message": "密码设置成功",
+                },
+            }
+
+    monkeypatch.setattr(runtime_module, "Session", FakeSession)
+    monkeypatch.setattr(runtime_module, "load_all", lambda: None)
+    monkeypatch.setattr(runtime_module, "get", lambda platform: FakePlatform)
+    monkeypatch.setattr(
+        runtime_module,
+        "build_platform_account",
+        lambda session, item: type("Account", (), {"extra": {"account_overview": {}}})(),
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "patch_account_graph",
+        lambda session, item, **kwargs: patched.update(kwargs),
+    )
+
+    result = runtime_module.PlatformRuntime().execute_action(
+        ActionExecutionCommand(
+            platform="chatgpt",
+            account_id=123,
+            action_id="set_password",
+            params={"password": "Configured123!"},
+        )
+    )
+
+    assert result.ok is True
+    assert model.password == "Configured123!"
+    assert patched["summary_updates"]["password_status"] == "configured"
+    assert patched["summary_updates"]["password_source"] == "settings"
+    assert patched["credential_updates"]["cookies"].endswith("secret-cookie")
+    assert patched["credential_updates"]["session_token"] == "secret-session"
+    assert result.data == {
+        "password_status": "configured",
+        "password_source": "settings",
+        "password_verification": proof,
+        "message": "密码设置成功",
+    }
+
+
+def test_platform_runtime_rejects_password_action_pseudo_success(monkeypatch):
+    patched = {}
+    model = type(
+        "Model",
+        (),
+        {"id": 123, "platform": "chatgpt", "password": "", "updated_at": None},
+    )()
+
+    class FakeSession:
+        def __init__(self, engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, model_cls, account_id):
+            return model
+
+        def add(self, item):
+            pass
+
+        def commit(self):
+            pass
+
+    class FakePlatform:
+        def __init__(self, config=None):
+            pass
+
+        def execute_action(self, action_id, account, params):
+            return {
+                "ok": True,
+                "data": {
+                    "password": "MustNotPersist123!",
+                    "password_status": "configured",
+                    "password_source": "settings",
+                    "cookies": "secret-cookie",
+                },
+            }
+
+    monkeypatch.setattr(runtime_module, "Session", FakeSession)
+    monkeypatch.setattr(runtime_module, "load_all", lambda: None)
+    monkeypatch.setattr(runtime_module, "get", lambda platform: FakePlatform)
+    monkeypatch.setattr(
+        runtime_module,
+        "build_platform_account",
+        lambda session, item: type("Account", (), {"extra": {"account_overview": {}}})(),
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "patch_account_graph",
+        lambda session, item, **kwargs: patched.update(kwargs),
+    )
+
+    result = runtime_module.PlatformRuntime().execute_action(
+        ActionExecutionCommand(
+            platform="chatgpt",
+            account_id=123,
+            action_id="set_password",
+            params={"password": "MustNotPersist123!"},
+        )
+    )
+
+    assert result.ok is False
+    assert model.password == ""
+    assert "credential_updates" not in patched or not patched["credential_updates"]
+    assert patched["summary_updates"]["password_status"] == "failed"
+    assert "password" not in (result.data or {})
+    assert "cookies" not in (result.data or {})
+
+
+def test_platform_runtime_late_cancellation_preserves_confirmed_password(monkeypatch):
+    state = {"action_finished": False, "committed": False}
+    patch_calls = []
+    model = type(
+        "Model",
+        (),
+        {"id": 123, "platform": "chatgpt", "password": "", "updated_at": None},
+    )()
+
+    class FakeSession:
+        def __init__(self, engine):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def get(self, model_cls, account_id):
+            return model
+
+        def add(self, item):
+            pass
+
+        def commit(self):
+            state["committed"] = True
+
+    class FakePlatform:
+        def __init__(self, config=None):
+            pass
+
+        def set_cancel_checker(self, checker):
+            self.checker = checker
+
+        def execute_action(self, action_id, account, params):
+            state["action_finished"] = True
+            return {
+                "ok": True,
+                "data": {
+                    "password": "Configured123!",
+                    "password_status": "configured",
+                    "password_source": "settings",
+                    "password_verification": "success_url",
+                },
+            }
+
+    monkeypatch.setattr(runtime_module, "Session", FakeSession)
+    monkeypatch.setattr(runtime_module, "load_all", lambda: None)
+    monkeypatch.setattr(runtime_module, "get", lambda platform: FakePlatform)
+    monkeypatch.setattr(
+        runtime_module,
+        "build_platform_account",
+        lambda session, item: type("Account", (), {"extra": {"account_overview": {}}})(),
+    )
+    monkeypatch.setattr(runtime_module, "patch_account_graph", lambda *args, **kwargs: patch_calls.append(kwargs))
+
+    result = runtime_module.PlatformRuntime().execute_action(
+        ActionExecutionCommand(
+            platform="chatgpt",
+            account_id=123,
+            action_id="set_password",
+            params={},
+        ),
+        cancel_check=lambda: state["action_finished"],
+    )
+
+    assert result.ok is True
+    assert result.error == ""
+    assert model.password == "Configured123!"
+    assert state["committed"] is True
+    assert len(patch_calls) == 1
+    assert patch_calls[0]["summary_updates"]["password_status"] == "configured"
+    assert "迟到取消" in result.data["message"]
+
+
+def test_password_action_public_text_is_sanitized_twice():
+    password = "Configured123!"
+    proxy = "http://proxy-user:proxy-secret@proxy.example.test:8080"
+    public = runtime_module._password_action_public_data(
+        {
+            "password_status": "failed",
+            "password_error": (
+                f"{password} {proxy} otp=123456 "
+                "__Secure-next-auth.session-token=cookie-secret"
+            ),
+            "message": f"retry {password} with 654321",
+            "cookies": "must-not-be-public",
+        },
+        {"password": password, "proxy": proxy},
+    )
+
+    serialized = str(public)
+    assert password not in serialized
+    assert proxy not in serialized
+    assert "123456" not in serialized
+    assert "654321" not in serialized
+    assert "cookie-secret" not in serialized
+    assert "must-not-be-public" not in serialized
